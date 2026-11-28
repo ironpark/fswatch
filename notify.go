@@ -99,11 +99,21 @@ func (q *queue) take() ([]string, bool, error) {
 // dirs without those below another of them. A recursive source watches
 // these.
 func roots(dirs []string) []string {
-	s := slices.Clone(dirs)
-	for i, d := range s {
-		s[i] = filepath.Clean(d)
+	s := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d != "" {
+			s = append(s, filepath.Clean(d))
+		}
 	}
-	slices.Sort(s)
+	slices.SortFunc(s, func(a, b string) int {
+		if a == "." && b != "." {
+			return -1
+		}
+		if b == "." && a != "." {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
 	s = slices.Compact(s)
 	var out []string
 	for _, d := range s {
@@ -118,8 +128,14 @@ func roots(dirs []string) []string {
 
 // within reports whether path is dir or below it.
 func within(dir, path string) bool {
+	if path == "" {
+		return false
+	}
 	if path == dir {
 		return true
+	}
+	if dir == "." {
+		return !filepath.IsAbs(path) && path != ".." && !strings.HasPrefix(path, ".."+string(filepath.Separator))
 	}
 	if !strings.HasPrefix(path, dir) {
 		return false

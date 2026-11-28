@@ -3,30 +3,54 @@ package fswatch
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// DefaultPatterns are the names [DefaultIgnore] leaves out: version
-// control directories, node_modules, Finder's .DS_Store, and the
-// temporary and backup files editors write beside the file they save:
-// Emacs's backups, lock files and auto-saves, Vim's swap files and the
-// file 4913 it writes to test a directory, and JetBrains' safe-write
-// copies.
-var DefaultPatterns = []string{
+// Ignorer reports whether a path found in a watched directory should be
+// left out, with all below it. Implementations must be safe for
+// concurrent use.
+type Ignorer interface {
+	Ignore(path string, isDir bool) bool
+}
+
+// IgnoreFunc adapts a function to an [Ignorer].
+type IgnoreFunc func(path string, isDir bool) bool
+
+// Ignore calls f(path, isDir), returning false when f is nil.
+func (f IgnoreFunc) Ignore(path string, isDir bool) bool {
+	return f != nil && f(path, isDir)
+}
+
+var defaultPatterns = []string{
 	".git", ".hg", ".svn", "node_modules", ".DS_Store",
 	"*~", ".#*", "#*#",
 	"*.swp", "*.swo", "*.swx", "4913",
 	"*___jb_tmp___", "*___jb_old___",
 }
 
-// IgnoreConfig says what an [Ignore] leaves out.
-type IgnoreConfig struct {
+// DefaultPatterns returns a copy of the names [DefaultIgnore] leaves out:
+// version control directories, node_modules, Finder's .DS_Store, and the
+// temporary and backup files editors write beside the file they save:
+// Emacs's backups, lock files and auto-saves, Vim's swap files and the
+// file 4913 it writes to test a directory, and JetBrains' safe-write
+// copies.
+func DefaultPatterns() []string {
+	return slices.Clone(defaultPatterns)
+}
+
+// IgnoreOptions configure an [Ignore].
+type IgnoreOptions struct {
+	// Defaults includes [DefaultPatterns] in addition to Patterns.
+	Defaults bool
 	// Patterns are matched, with path.Match, against each element of a
 	// path: a match leaves out the path and all below it, wherever the
 	// element is.
@@ -37,68 +61,155 @@ type IgnoreConfig struct {
 	// Git also leaves out what git ignores, by its .gitignore files,
 	// .git/info/exclude and core.excludesFile, for a path in a git work
 	// tree. Git is asked, with git check-ignore, once for each work tree
-	// in a call to Filter, and once for each directory in a call to
-	// Match, which asks about the directory's other entries meanwhile;
-	// answers are kept until [Ignore.Reset].
+	// in a call to IgnoredAll, and once for each directory in a call to
+	// Ignore, which asks about the directory's other entries meanwhile.
+	// A [Watcher] or [Tree] using an *Ignore resets it automatically when
+	// a .gitignore changes; [Ignore.Reset] may also be called directly.
 	Git bool
 	// Fallback are patterns, as Patterns, that apply where git's rules
 	// do not: without Git, outside a work tree, or where git is not
 	// installed or fails.
 	Fallback []string
+	// Logf, when set, is told when git ignore rules cannot be used and
+	// Fallback applies instead.
+	Logf func(format string, args ...any)
 }
 
 // Ignore leaves out paths by their names, by the directories they are
-// in, and optionally by what git ignores. Its Match method is an
-// [Options.Ignore]. A nil *Ignore leaves out nothing. It is safe for
-// concurrent use.
+// in, and optionally by what git ignores. It implements [Ignorer]. A
+// nil *Ignore leaves out nothing. It is safe for concurrent use.
 type Ignore struct {
-	c   IgnoreConfig
+	o   IgnoreOptions
 	git string // the git program, or "" when not asked or not found
+	gen atomic.Uint64
 
-	mu    sync.Mutex
-	cache map[string]bool   // git's answers
-	tops  map[string]string // a directory's git work tree, or ""
+	mu      sync.Mutex
+	cache   map[string]bool   // git's answers
+	tops    map[string]string // a directory's git work tree, or ""
+	nextSub uint64
+	subs    map[uint64]func()
 }
 
 // ignoreCacheMax bounds the answers kept; past it they are forgotten.
 const ignoreCacheMax = 50000
 
-// NewIgnore returns the rules c describes.
-func NewIgnore(c IgnoreConfig) *Ignore {
-	ig := &Ignore{cache: map[string]bool{}, tops: map[string]string{}}
-	ig.c.Patterns = append([]string(nil), c.Patterns...)
-	ig.c.Fallback = append([]string(nil), c.Fallback...)
-	for _, d := range c.Dirs {
-		if d != "" {
-			ig.c.Dirs = append(ig.c.Dirs, filepath.Clean(d))
+// NewIgnore returns the rules opts describes, returning an error if any
+// pattern in Patterns or Fallback has invalid [path.Match] syntax.
+func NewIgnore(opts IgnoreOptions) (*Ignore, error) {
+	for _, pat := range opts.Patterns {
+		if _, err := path.Match(pat, ""); err != nil {
+			return nil, fmt.Errorf("fswatch: invalid ignore pattern %q: %w", pat, err)
 		}
 	}
-	if c.Git {
-		ig.c.Git = true
-		ig.git, _ = exec.LookPath("git")
+	for _, pat := range opts.Fallback {
+		if _, err := path.Match(pat, ""); err != nil {
+			return nil, fmt.Errorf("fswatch: invalid fallback ignore pattern %q: %w", pat, err)
+		}
 	}
-	return ig
+	ig := &Ignore{
+		cache: map[string]bool{},
+		tops:  map[string]string{},
+	}
+	ig.o.Logf = opts.Logf
+	if opts.Defaults {
+		ig.o.Defaults = true
+		ig.o.Patterns = append(ig.o.Patterns, defaultPatterns...)
+	}
+	ig.o.Patterns = append(ig.o.Patterns, opts.Patterns...)
+	ig.o.Fallback = append([]string(nil), opts.Fallback...)
+	for _, d := range opts.Dirs {
+		if d != "" {
+			ig.o.Dirs = append(ig.o.Dirs, filepath.Clean(d))
+		}
+	}
+	if opts.Git {
+		ig.o.Git = true
+		var err error
+		ig.git, err = exec.LookPath("git")
+		if err != nil {
+			ig.logf("git not found on PATH; using fallback ignore rules")
+		}
+	}
+	return ig, nil
 }
 
 // DefaultIgnore returns rules that leave out [DefaultPatterns].
 func DefaultIgnore() *Ignore {
-	return NewIgnore(IgnoreConfig{Patterns: DefaultPatterns})
+	ig, err := NewIgnore(IgnoreOptions{Defaults: true})
+	if err != nil {
+		panic(err)
+	}
+	return ig
 }
 
-// Reset forgets git's answers, for when a .gitignore changed.
+func (ig *Ignore) logf(format string, args ...any) {
+	if ig != nil && ig.o.Logf != nil {
+		ig.o.Logf(format, args...)
+	}
+}
+
+func (ig *Ignore) usesGit() bool {
+	return ig != nil && ig.o.Git && ig.git != ""
+}
+
+func (ig *Ignore) generation() uint64 {
+	if ig == nil {
+		return 0
+	}
+	return ig.gen.Load()
+}
+
+// onReset registers fn to be called whenever Reset runs, returning its
+// subscription ID and an unregister function.
+func (ig *Ignore) onReset(fn func()) (id uint64, cancel func()) {
+	if ig == nil {
+		return 0, func() {}
+	}
+	ig.mu.Lock()
+	ig.nextSub++
+	id = ig.nextSub
+	if ig.subs == nil {
+		ig.subs = map[uint64]func(){}
+	}
+	ig.subs[id] = fn
+	ig.mu.Unlock()
+	return id, func() {
+		ig.mu.Lock()
+		delete(ig.subs, id)
+		ig.mu.Unlock()
+	}
+}
+
+// Reset forgets git's answers, for when git ignore rules changed outside
+// a watched directory (such as core.excludesFile). Any running [Watcher]
+// or [Tree] using ig is notified to refresh automatically.
 func (ig *Ignore) Reset() {
+	ig.resetFrom(0)
+}
+
+func (ig *Ignore) resetFrom(skipID uint64) {
 	if ig == nil {
 		return
 	}
 	ig.mu.Lock()
 	ig.cache = map[string]bool{}
 	ig.tops = map[string]string{}
+	ig.gen.Add(1)
+	var notify []func()
+	for id, fn := range ig.subs {
+		if id != skipID {
+			notify = append(notify, fn)
+		}
+	}
 	ig.mu.Unlock()
+	for _, fn := range notify {
+		fn()
+	}
 }
 
-// Match reports whether path is left out. isDir is not needed by the
-// rules; it is there so that Match is an [Options.Ignore].
-func (ig *Ignore) Match(path string, isDir bool) bool {
+// Ignore reports whether path is left out, implementing [Ignorer].
+// isDir is not needed by the rules.
+func (ig *Ignore) Ignore(path string, isDir bool) bool {
 	return ig.filter([]string{path}, true)[0]
 }
 
@@ -107,10 +218,19 @@ func (ig *Ignore) Ignored(path string) bool {
 	return ig.filter([]string{path}, true)[0]
 }
 
-// Filter reports, for each of paths, whether it is left out, asking git
-// at most once for each work tree.
-func (ig *Ignore) Filter(paths []string) []bool {
+// IgnoredAll reports, for each of paths, whether it is left out, asking
+// git at most once for each work tree.
+func (ig *Ignore) IgnoredAll(paths []string) []bool {
 	return ig.filter(paths, false)
+}
+
+// isGitIgnoreFile reports whether path is a git ignore rules file.
+func isGitIgnoreFile(p string) bool {
+	if filepath.Base(p) == ".gitignore" {
+		return true
+	}
+	s := filepath.ToSlash(p)
+	return s == ".git/info/exclude" || strings.HasSuffix(s, "/.git/info/exclude")
 }
 
 // filter is Filter; siblings has git asked about the other entries of
@@ -149,12 +269,12 @@ func (ig *Ignore) classify(paths, clean []string, out []bool) (ask map[string][]
 			continue
 		}
 		if ig.git == "" {
-			out[i] = matchAny(ig.c.Fallback, p)
+			out[i] = matchAny(ig.o.Fallback, p)
 			continue
 		}
 		if top, ok := ig.tops[filepath.Dir(p)]; ok {
 			if top == "" {
-				out[i] = matchAny(ig.c.Fallback, p)
+				out[i] = matchAny(ig.o.Fallback, p)
 			} else {
 				ask[top] = append(ask[top], i)
 			}
@@ -173,7 +293,7 @@ func (ig *Ignore) resolveTops(needTop []int, clean []string, out []bool, ask map
 	for _, i := range needTop {
 		top := ig.top(filepath.Dir(clean[i]))
 		if top == "" {
-			out[i] = matchAny(ig.c.Fallback, clean[i])
+			out[i] = matchAny(ig.o.Fallback, clean[i])
 			continue
 		}
 		ask[top] = append(ask[top], i)
@@ -206,7 +326,7 @@ func (ig *Ignore) askGit(ask map[string][]int, clean []string, out []bool, sibli
 			if ok {
 				out[i] = ignored[clean[i]]
 			} else {
-				out[i] = matchAny(ig.c.Fallback, clean[i])
+				out[i] = matchAny(ig.o.Fallback, clean[i])
 			}
 		}
 		ig.mu.Unlock()
@@ -215,10 +335,10 @@ func (ig *Ignore) askGit(ask map[string][]int, clean []string, out []bool, sibli
 
 // fixed reports whether the patterns or the directories leave out p.
 func (ig *Ignore) fixed(p string) bool {
-	if matchAny(ig.c.Patterns, p) {
+	if matchAny(ig.o.Patterns, p) {
 		return true
 	}
-	for _, d := range ig.c.Dirs {
+	for _, d := range ig.o.Dirs {
 		if within(d, p) {
 			return true
 		}
@@ -274,9 +394,15 @@ func matchAny(patterns []string, p string) bool {
 
 // top returns the git work tree dir is in, or "". ig.mu must not be held.
 func (ig *Ignore) top(dir string) string {
+	start := dir
+	if !filepath.IsAbs(start) {
+		if abs, err := filepath.Abs(start); err == nil {
+			start = abs
+		}
+	}
 	var walked []string
 	top := ""
-	for d := dir; ; d = filepath.Dir(d) {
+	for d := start; ; d = filepath.Dir(d) {
 		ig.mu.Lock()
 		t, ok := ig.tops[d]
 		ig.mu.Unlock()
@@ -294,13 +420,16 @@ func (ig *Ignore) top(dir string) string {
 			break
 		}
 	}
-	if len(walked) > 0 {
+	if len(walked) > 0 || start != dir {
 		ig.mu.Lock()
 		if len(ig.tops) > ignoreCacheMax {
 			ig.tops = map[string]string{}
 		}
 		for _, d := range walked {
 			ig.tops[d] = top
+		}
+		if start != dir {
+			ig.tops[dir] = top
 		}
 		ig.mu.Unlock()
 	}
@@ -314,7 +443,15 @@ func (ig *Ignore) checkIgnore(top string, paths []string) (ignored map[string]bo
 	var in bytes.Buffer
 	byName := map[string]string{}
 	for _, p := range paths {
-		rel, err := filepath.Rel(top, p)
+		target := p
+		if !filepath.IsAbs(target) {
+			abs, err := filepath.Abs(target)
+			if err != nil {
+				return nil, false
+			}
+			target = abs
+		}
+		rel, err := filepath.Rel(top, target)
 		if err != nil {
 			return nil, false
 		}
@@ -331,6 +468,7 @@ func (ig *Ignore) checkIgnore(top string, paths []string) (ignored map[string]bo
 	if err != nil {
 		// Status 1 is git's "none of them".
 		if ee, isExit := err.(*exec.ExitError); !isExit || ee.ExitCode() != 1 {
+			ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
 			return nil, false
 		}
 	}

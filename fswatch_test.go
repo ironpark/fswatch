@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -23,8 +24,7 @@ func TestSync(t *testing.T) {
 	touch(t, b, "b")
 	w := New(Options{NoNotify: true})
 	w.Add(a, b, c)
-	ctx := context.Background()
-	if got := w.Sync(ctx); len(got.Changes) != 0 {
+	if got := mustSync(t, w); len(got.Changes) != 0 {
 		t.Fatalf("first scan reported %v", got.Changes)
 	}
 	if w.Len() != 3 {
@@ -32,21 +32,21 @@ func TestSync(t *testing.T) {
 	}
 
 	touch(t, a, "a2")
-	if got := w.Sync(ctx).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
 		t.Errorf("after modifying a: %v", got)
 	}
-	if got := w.Sync(ctx).Changes; len(got) != 0 {
+	if got := mustSync(t, w).Changes; len(got) != 0 {
 		t.Errorf("a change was reported twice: %v", got)
 	}
 
 	remove(t, b)
-	if got := w.Sync(ctx).Changes; !slices.Equal(got, []Event{ev(Remove, b)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Remove, b)}) {
 		t.Errorf("after removing b: %v", got)
 	}
 
 	// A path given that did not exist and now does.
 	touch(t, c, "c")
-	if got := w.Sync(ctx).Changes; !slices.Equal(got, []Event{ev(Create, c)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Create, c)}) {
 		t.Errorf("after creating c: %v", got)
 	}
 
@@ -54,14 +54,14 @@ func TestSync(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "a.tmp")
 	touch(t, tmp, "a3-renamed")
 	rename(t, tmp, a)
-	if got := w.Sync(ctx).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
 		t.Errorf("after replacing a by rename: %v", got)
 	}
 
 	// Deleted and made again between two scans: written.
 	remove(t, c)
 	touch(t, c, "c again")
-	if got := w.Sync(ctx).Changes; !slices.Equal(got, []Event{ev(Write, c)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, c)}) {
 		t.Errorf("after deleting and making c again: %v", got)
 	}
 }
@@ -79,12 +79,12 @@ func TestSetKeepsStamps(t *testing.T) {
 	if added := w.Set([]string{a, b}); !slices.Equal(added, []string{b}) {
 		t.Errorf("Set added %v, want [b]", added)
 	}
-	if got := w.Sync(context.Background()).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
 		t.Errorf("after Set: %v, want a written", got)
 	}
 	w.Set([]string{b})
 	touch(t, a, "a3")
-	if got := w.Sync(context.Background()).Changes; len(got) != 0 {
+	if got := mustSync(t, w).Changes; len(got) != 0 {
 		t.Errorf("a path dropped from the set was reported: %v", got)
 	}
 }
@@ -109,7 +109,7 @@ func TestAddRemove(t *testing.T) {
 	}
 	touch(t, filepath.Join(dir, "b"), "b2")
 	touch(t, filepath.Join(dir, "a"), "a2")
-	got := w.Sync(context.Background()).Changes
+	got := mustSync(t, w).Changes
 	if !slices.Equal(got, []Event{ev(Write, filepath.Join(dir, "a"))}) {
 		t.Errorf("after Remove: %v, want only a", got)
 	}
@@ -156,7 +156,11 @@ func TestRecursive(t *testing.T) {
 		mkfiles(t, dir, map[string]string{"a/b/c": "c", "node_modules/m/i.js": "x", "out/bin": "x"})
 		o := testOptions(t, poll)
 		o.Recursive = true
-		o.Ignore = NewIgnore(IgnoreConfig{Patterns: DefaultPatterns, Dirs: []string{filepath.Join(dir, "out")}}).Match
+		ig, err := NewIgnore(IgnoreOptions{Defaults: true, Dirs: []string{filepath.Join(dir, "out")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.Ignore = ig
 		w := New(o)
 		w.Add(dir)
 		out := start(t, w)
@@ -198,7 +202,7 @@ func TestRenameSave(t *testing.T) {
 		main := filepath.Join(dir, "main.go")
 		write(t, main, "package main\n")
 		o := testOptions(t, poll)
-		o.Ignore = DefaultIgnore().Match
+		o.Ignore = DefaultIgnore()
 		w := New(o)
 		w.Add(dir)
 		out := start(t, w)
@@ -271,14 +275,14 @@ func TestMerge(t *testing.T) {
 // comments.
 var commentBlind = Content{
 	Match: func(p string) bool { return strings.HasSuffix(p, ".src") },
-	Sum: func(_ string, data []byte) []byte {
+	Sum: func(_ string, data []byte) string {
 		var keep []string
 		for l := range strings.SplitSeq(string(data), "\n") {
 			if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
 				keep = append(keep, l)
 			}
 		}
-		return []byte(strings.Join(keep, "\n"))
+		return strings.Join(keep, "\n")
 	},
 }
 
@@ -342,14 +346,14 @@ func TestTruncatedSave(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		done <- retry(func() error { return os.WriteFile(path, []byte(src+"# A comment.\n"), 0o644) })
 	}()
-	got := w.Sync(context.Background()).Changes
+	got := mustSync(t, w).Changes
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(got, []Event{{Path: path, Op: Write, Same: true}}) {
 		t.Errorf("got %v, want the comment's edit the same", got)
 	}
-	if got := w.Sync(context.Background()).Changes; len(got) > 0 {
+	if got := mustSync(t, w).Changes; len(got) > 0 {
 		t.Errorf("the next scan judges the file again: %v", got)
 	}
 }
@@ -376,19 +380,19 @@ func TestSteady(t *testing.T) {
 		}
 		done <- err
 	}()
-	if got := w.Sync(context.Background()).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
 		t.Errorf("got %v, want one write", got)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if got := w.Sync(context.Background()).Changes; len(got) > 0 {
+	if got := mustSync(t, w).Changes; len(got) > 0 {
 		t.Errorf("the save was reported in two parts: %v", got)
 	}
 
 	touch(t, path, "")
 	start := time.Now()
-	if got := w.Sync(context.Background()).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
 		t.Errorf("an emptied file: %v", got)
 	}
 	if d := time.Since(start); d < 150*time.Millisecond || d > 2*time.Second {
@@ -419,7 +423,7 @@ func TestLostEventsRescan(t *testing.T) {
 	if err := os.Chtimes(dir, fi.ModTime(), fi.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.Sync(context.Background()).Changes; len(got) > 0 {
+	if got := mustSync(t, w).Changes; len(got) > 0 {
 		t.Fatalf("a scan of the stamps found %v; the test cannot hide the file", got)
 	}
 	src.lost()
@@ -449,7 +453,7 @@ func TestNotifiedPathRelists(t *testing.T) {
 	}
 	src := newFakeSource()
 	o := testOptions(t, false)
-	o.Ignore = DefaultIgnore().Match
+	o.Ignore = DefaultIgnore()
 	w := New(o)
 	withFake(w, src)
 	w.Add(dir)
@@ -575,13 +579,13 @@ func TestDroppedTreeCompacts(t *testing.T) {
 	if w.peak < compactBelow {
 		t.Fatalf("peak %d after watching %d files", w.peak, len(files))
 	}
-	w.Sync(context.Background())
+	mustSync(t, w)
 	w.Set([]string{small})
 	if w.Len() != 2 || w.peak != 2 {
 		t.Errorf("after the tree was dropped: %d paths, peak %d; want 2, 2", w.Len(), w.peak)
 	}
 	touch(t, a, "a2")
-	if got := w.Sync(context.Background()).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
 		t.Errorf("after compacting: %v, want a written", got)
 	}
 }
@@ -623,7 +627,7 @@ func TestSyncConcurrentAndRunExit(t *testing.T) {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			_ = w.Sync(ctx)
+			_, _ = w.Sync(ctx)
 		})
 	}
 	wg.Wait()
@@ -643,7 +647,7 @@ func TestSyncConcurrentAndRunExit(t *testing.T) {
 		go func() {
 			sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer scancel()
-			_ = w.Sync(sctx)
+			_, _ = w.Sync(sctx)
 			close(syncDone)
 		}()
 		cancel()
@@ -680,7 +684,7 @@ func TestSyncDrainsPendingNotifications(t *testing.T) {
 	}
 	src.push(x)
 	// Without draining src.take(), dir's unchanged mtime hides x from Sync.
-	got := w.Sync(context.Background()).Changes
+	got := mustSync(t, w).Changes
 	if !slices.Equal(got, []Event{ev(Create, x)}) {
 		t.Fatalf("Sync got %v, want %v", got, []Event{ev(Create, x)})
 	}
@@ -774,5 +778,262 @@ func TestJudgeDeduplicatesRemoves(t *testing.T) {
 	want := []Event{{Path: "/tmp/a", Op: Remove}}
 	if !slices.Equal(evs, want) {
 		t.Fatalf("judge = %v, want %v", evs, want)
+	}
+}
+
+func TestEmptyPathIgnored(t *testing.T) {
+	w := New(Options{NoNotify: true})
+	w.Add("")
+	if w.Len() != 0 {
+		t.Fatalf("Add(\"\") watched %d paths, want 0", w.Len())
+	}
+	if added := w.Set([]string{""}); len(added) != 0 || w.Len() != 0 {
+		t.Fatalf("Set([\"\"]) = %v, len %d; want empty, 0", added, w.Len())
+	}
+	w.Remove("")
+}
+
+func TestRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	mkfiles(t, dir, map[string]string{"a.txt": "one", "sub/b.txt": "two"})
+	t.Chdir(dir)
+
+	o := testOptions(t, false)
+	o.Recursive = true
+	w := New(o)
+	w.Add(".")
+	out := start(t, w)
+
+	write(t, "a.txt", "one-updated")
+	expect(t, out, "relative file written", ev(Write, "a.txt"))
+	write(t, filepath.Join("sub", "c.txt"), "three")
+	expect(t, out, "relative subdir file created", ev(Create, filepath.Join("sub", "c.txt")))
+}
+
+func TestReadyLifecycleAndStartupChange(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	touch(t, a, "one")
+
+	o := testOptions(t, false)
+	o.Rescan = -1 // disabled so startup scan must catch pre-Run change
+	w := New(o)
+	w.Add(dir)
+
+	// Modify between Add and Run: caught by initial scan without waiting for Rescan.
+	touch(t, a, "two")
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan Batch, 1)
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx, out)
+		close(done)
+	}()
+	<-w.Ready()
+	expect(t, out, "change between Add and Run", ev(Write, a))
+	cancel()
+	<-done
+
+	// Ready resets for the next Run and unblocks on an already-canceled context.
+	canceled, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	ready := w.Ready()
+	select {
+	case <-ready:
+		t.Fatal("Ready was already closed before second Run")
+	default:
+	}
+	w.Run(canceled, out)
+	select {
+	case <-ready:
+	default:
+		t.Fatal("Ready was not closed after early-canceled Run")
+	}
+}
+
+func TestSyncContextCancel(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	touch(t, a, "one")
+
+	w := New(Options{NoNotify: true, Poll: time.Hour})
+	w.Add(a)
+
+	// Idle Sync with canceled context returns error without advancing stamps.
+	touch(t, a, "two")
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if _, err := w.Sync(cctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sync(canceled) err = %v, want context.Canceled", err)
+	}
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+		t.Fatalf("change lost after canceled idle Sync: %v", got)
+	}
+
+	// Active Run: canceled Sync returns error and preserves pending changes for out.
+	out := start(t, w)
+	touch(t, a, "three")
+	if _, err := w.Sync(cctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sync(canceled) while running err = %v, want context.Canceled", err)
+	}
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+		t.Fatalf("Sync after canceled Sync got %v, want write", got)
+	}
+	_ = out
+}
+
+func TestNegativeSettleAndRescan(t *testing.T) {
+	dir := t.TempDir()
+	src := newFakeSource()
+	w := New(Options{
+		Settle: -1,
+		Rescan: -1,
+		Poll:   30 * time.Millisecond,
+	})
+	withFake(w, src)
+	w.Add(dir)
+	out := start(t, w)
+	<-src.dirs
+
+	// Immediate delivery without settle wait.
+	a := filepath.Join(dir, "a")
+	touch(t, a, "one")
+	src.push(a)
+	expect(t, out, "immediate with negative Settle", ev(Create, a))
+
+	// Source failure still falls back to polling even when Rescan was disabled.
+	src.fail(errors.New("boom"))
+	b := filepath.Join(dir, "b")
+	touch(t, b, "two")
+	expect(t, out, "fallback poll after disabled Rescan", ev(Create, b))
+}
+
+// Returning an empty string from Content.Sum still participates in Same
+// comparison, and stateful non-thread-safe Match/Sum hooks are serialized.
+func TestContentEmptySumAndSerialized(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "only.src")
+	touch(t, f, "# first comment\n")
+
+	// Intentionally unsynchronized state: -race catches any concurrent calls.
+	var calls int
+	w := New(Options{
+		NoNotify: true,
+		Poll:     10 * time.Millisecond,
+		Content: Content{
+			Match: func(p string) bool {
+				calls++
+				return strings.HasSuffix(p, ".src")
+			},
+			Sum: func(_ string, data []byte) string {
+				calls++
+				return commentBlind.Sum("", data)
+			},
+		},
+	})
+	w.Add(f)
+	w.waitBG()
+
+	// Both versions sum to "" -> Same must be true.
+	touch(t, f, "# second comment\n")
+	got := mustSync(t, w).Changes
+	if !slices.Equal(got, []Event{{Path: f, Op: Write, Same: true}}) {
+		t.Fatalf("empty sum edit = %v, want Write Same=true", got)
+	}
+
+	// Concurrent Add (triggering background fingerprint) and Sync must not race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		p := filepath.Join(dir, fmt.Sprintf("c%d.src", i))
+		touch(t, p, "# c\n")
+		wg.Go(func() { w.Add(p) })
+		wg.Go(func() { _, _ = w.Sync(context.Background()) })
+	}
+	wg.Wait()
+	w.waitBG()
+	if calls == 0 {
+		t.Fatal("Content hooks were never called")
+	}
+}
+
+// Editing .gitignore automatically resets an attached *Ignore and updates
+// the watched set without manual Reset/Rescan calls.
+func TestGitIgnoreAutoResetAndRescan(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	mkfiles(t, root, map[string]string{
+		".gitignore":     "generated/\n",
+		"generated/g.go": "package generated\n",
+		"main.go":        "package main\n",
+	})
+	ig, err := NewIgnore(IgnoreOptions{Patterns: []string{".git"}, Git: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(Options{NoNotify: true, Recursive: true, Ignore: ig})
+	w.Add(root)
+	// root, .gitignore, main.go (generated/ is ignored)
+	if w.Len() != 3 {
+		t.Fatalf("initial Len = %d, want 3", w.Len())
+	}
+
+	// Un-ignore generated/ by editing .gitignore: Sync picks up generated/ automatically.
+	touch(t, filepath.Join(root, ".gitignore"), "")
+	got := mustSync(t, w).Changes
+	genDir := filepath.Join(root, "generated")
+	genFile := filepath.Join(genDir, "g.go")
+	if !slices.Contains(got, ev(Create, genFile)) || !slices.Contains(got, dirEv(Create, genDir)) {
+		t.Fatalf("after un-ignoring: got %v, want generated/ and g.go created", got)
+	}
+
+	// Re-ignore generated/ via .gitignore: generated/ is dropped automatically.
+	touch(t, filepath.Join(root, ".gitignore"), "generated/\n")
+	got = mustSync(t, w).Changes
+	if !slices.Contains(got, ev(Remove, genFile)) {
+		t.Fatalf("after re-ignoring: got %v, want g.go removed", got)
+	}
+	if w.Len() != 3 {
+		t.Fatalf("Len after re-ignoring = %d, want 3", w.Len())
+	}
+}
+
+// Unreadable directories log once via Options.Logf instead of failing silently
+// or spamming on every scan.
+func TestReadDirErrorLoggedOnce(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0000 is not enforced on windows or as root")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	mkdir(t, locked)
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	var mu sync.Mutex
+	var logs []string
+	w := New(Options{
+		NoNotify:  true,
+		Recursive: true,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	w.Add(dir)
+	w.check(true, nil)
+	w.check(true, nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) != 1 || !strings.Contains(logs[0], locked) {
+		t.Fatalf("logs = %q, want 1 error mentioning %s", logs, locked)
 	}
 }

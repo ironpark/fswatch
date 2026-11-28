@@ -30,9 +30,9 @@
 //     buffer, which completes with no records, has everything rescanned.
 //
 // A slow scan runs every [Options.Rescan] whatever the system says, to
-// catch a notification that never came, as on some network file systems.
-// Where there are no notifications, or with [Options.NoNotify], the scan
-// runs every [Options.Poll] instead.
+// catch a notification that never came, as on some network file systems;
+// a negative duration disables it. Where there are no notifications, or
+// with [Options.NoNotify], the scan runs every [Options.Poll] instead.
 //
 // # What is reported
 //

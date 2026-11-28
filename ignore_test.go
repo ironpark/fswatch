@@ -1,8 +1,11 @@
 package fswatch
 
 import (
+	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -11,19 +14,28 @@ type ignoreCase struct {
 	want bool
 }
 
+func mustNewIgnore(t *testing.T, opts IgnoreOptions) *Ignore {
+	t.Helper()
+	ig, err := NewIgnore(opts)
+	if err != nil {
+		t.Fatalf("NewIgnore: %v", err)
+	}
+	return ig
+}
+
 func checkIgnore(t *testing.T, ig *Ignore, root string, cases []ignoreCase) {
 	t.Helper()
 	paths := make([]string, len(cases))
 	for i, c := range cases {
 		paths[i] = filepath.Join(root, filepath.FromSlash(c.path))
 	}
-	got := ig.Filter(paths)
+	got := ig.IgnoredAll(paths)
 	for i, c := range cases {
 		if got[i] != c.want {
 			t.Errorf("%s: ignored = %v, want %v", c.path, got[i], c.want)
 		}
 		// One at a time, from the cache, the same.
-		if one := ig.Match(paths[i], false); one != c.want {
+		if one := ig.Ignore(paths[i], false); one != c.want {
 			t.Errorf("%s alone: ignored = %v, want %v", c.path, one, c.want)
 		}
 	}
@@ -31,10 +43,11 @@ func checkIgnore(t *testing.T, ig *Ignore, root string, cases []ignoreCase) {
 
 func TestIgnorePatterns(t *testing.T) {
 	root := t.TempDir()
-	ig := NewIgnore(IgnoreConfig{Patterns: DefaultPatterns, Dirs: []string{filepath.Join(root, "out")}})
+	ig := mustNewIgnore(t, IgnoreOptions{Defaults: true, Patterns: []string{"*.bak"}, Dirs: []string{filepath.Join(root, "out")}})
 	checkIgnore(t, ig, root, []ignoreCase{
 		{"main.go", false},
 		{"a/b.txt", false},
+		{"a/b.bak", true},
 		{".git/HEAD", true},
 		{"a/.hg/store", true},
 		{"node_modules/x/index.js", true},
@@ -51,6 +64,22 @@ func TestIgnorePatterns(t *testing.T) {
 		{"out", true},
 		{"output/app", false},
 	})
+
+	// DefaultPatterns returns a fresh slice that cannot mutate DefaultIgnore.
+	pats := DefaultPatterns()
+	pats[0] = "main.go"
+	if DefaultIgnore().Ignored("main.go") {
+		t.Error("mutating DefaultPatterns affected DefaultIgnore")
+	}
+}
+
+func TestIgnoreInvalidPattern(t *testing.T) {
+	if _, err := NewIgnore(IgnoreOptions{Patterns: []string{"[unclosed"}}); err == nil {
+		t.Fatal("expected error for invalid Pattern")
+	}
+	if _, err := NewIgnore(IgnoreOptions{Fallback: []string{"[unclosed"}}); err == nil {
+		t.Fatal("expected error for invalid Fallback pattern")
+	}
 }
 
 func TestIgnoreGit(t *testing.T) {
@@ -69,7 +98,7 @@ func TestIgnoreGit(t *testing.T) {
 		"a/local/x.go":   "package local\n",
 		"generated/g.go": "package generated\n",
 	})
-	ig := NewIgnore(IgnoreConfig{Patterns: []string{".git"}, Dirs: []string{filepath.Join(root, "build")}, Git: true, Fallback: []string{"node_modules"}})
+	ig := mustNewIgnore(t, IgnoreOptions{Patterns: []string{".git"}, Dirs: []string{filepath.Join(root, "build")}, Git: true, Fallback: []string{"node_modules"}})
 	checkIgnore(t, ig, root, []ignoreCase{
 		{"main.go", false},
 		{"a/a.go", false},
@@ -87,6 +116,18 @@ func TestIgnoreGit(t *testing.T) {
 		{"node_modules/x.js", false}, // git's rules replace the fallback
 	})
 
+	// Relative paths resolve against CWD and find the enclosing git work tree.
+	t.Chdir(filepath.Join(root, "a"))
+	if !ig.Ignored("trace.log") {
+		t.Error("relative path trace.log in subdir was not git-ignored")
+	}
+	if ig.Ignored("a.go") {
+		t.Error("relative path a.go was wrongly ignored")
+	}
+	if !ig.Ignored(filepath.Join("local", "x.go")) {
+		t.Error("relative path local/x.go was not ignored by nested .gitignore")
+	}
+
 	// A changed .gitignore counts once the answers are reset.
 	mkfiles(t, root, map[string]string{".gitignore": "*.log\n"})
 	if !ig.Ignored(filepath.Join(root, "generated", "g.go")) {
@@ -98,10 +139,10 @@ func TestIgnoreGit(t *testing.T) {
 		{"keep.log", true},
 	})
 
-	// Match asks about a directory's other entries at once.
+	// Ignore asks about a directory's other entries at once.
 	ig.Reset()
 	mkfiles(t, root, map[string]string{"b/x.log": "", "b/y.go": "", "b/z.log": ""})
-	ig.Match(filepath.Join(root, "b", "x.log"), false)
+	ig.Ignore(filepath.Join(root, "b", "x.log"), false)
 	ig.mu.Lock()
 	z, ok := ig.cache[filepath.Join(root, "b", "z.log")]
 	ig.mu.Unlock()
@@ -113,7 +154,7 @@ func TestIgnoreGit(t *testing.T) {
 func TestIgnoreWithoutGit(t *testing.T) {
 	root := t.TempDir()
 	mkfiles(t, root, map[string]string{".gitignore": "*.go\n", "a.go": "package a\n"})
-	ig := NewIgnore(IgnoreConfig{Patterns: []string{".git"}, Dirs: []string{filepath.Join(root, "out")}, Git: true, Fallback: []string{"node_modules"}})
+	ig := mustNewIgnore(t, IgnoreOptions{Patterns: []string{".git"}, Dirs: []string{filepath.Join(root, "out")}, Git: true, Fallback: []string{"node_modules"}})
 	ig.git = "" // as when git is not on PATH
 	checkIgnore(t, ig, root, []ignoreCase{
 		{"a.go", false}, // .gitignore is git's, unread without it
@@ -125,10 +166,35 @@ func TestIgnoreWithoutGit(t *testing.T) {
 	})
 }
 
+func TestIgnoreGitFailureLogs(t *testing.T) {
+	root := t.TempDir()
+	mkfiles(t, root, map[string]string{".git/HEAD": "", "node_modules/x.js": ""})
+	var mu sync.Mutex
+	var logs []string
+	ig := mustNewIgnore(t, IgnoreOptions{
+		Git:      true,
+		Fallback: []string{"node_modules"},
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	ig.git = filepath.Join(root, "nonexistent-git-binary")
+	if !ig.Ignored(filepath.Join(root, "node_modules", "x.js")) {
+		t.Fatal("fallback rule did not apply after git failure")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) == 0 || !strings.Contains(logs[0], "fallback") {
+		t.Fatalf("logs = %q, want fallback message", logs)
+	}
+}
+
 // Outside a git work tree, git is not asked, and the fallback applies.
 func TestIgnoreOutsideWorkTree(t *testing.T) {
 	root := t.TempDir()
-	ig := NewIgnore(IgnoreConfig{Git: true, Fallback: []string{"node_modules"}})
+	ig := mustNewIgnore(t, IgnoreOptions{Git: true, Fallback: []string{"node_modules"}})
 	checkIgnore(t, ig, root, []ignoreCase{
 		{"a.go", false},
 		{"node_modules/x", true},
@@ -137,14 +203,18 @@ func TestIgnoreOutsideWorkTree(t *testing.T) {
 
 func TestIgnoreNil(t *testing.T) {
 	var ig *Ignore
-	if ig.Match("/x/.git/HEAD", true) || ig.Ignored("/x/.git/HEAD") {
+	if ig.Ignore("/x/.git/HEAD", true) || ig.Ignored("/x/.git/HEAD") {
 		t.Error("nil Ignore ignored a path")
+	}
+	var fn IgnoreFunc
+	if fn.Ignore("/x", false) {
+		t.Error("nil IgnoreFunc ignored a path")
 	}
 	ig.Reset()
 }
 
 func TestIgnoreResetClearsTops(t *testing.T) {
-	ig := NewIgnore(IgnoreConfig{Git: true})
+	ig := mustNewIgnore(t, IgnoreOptions{Git: true})
 	ig.mu.Lock()
 	ig.tops["/a/b"] = "/a"
 	ig.mu.Unlock()

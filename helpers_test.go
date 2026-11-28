@@ -102,9 +102,18 @@ func start(t *testing.T, w *Watcher) <-chan Batch {
 		cancel()
 		<-done
 	})
-	// The source starts, and the fingerprints are taken.
-	time.Sleep(150 * time.Millisecond)
+	<-w.Ready()
+	w.waitBG()
 	return out
+}
+
+func mustSync(t *testing.T, w *Watcher) Batch {
+	t.Helper()
+	b, err := w.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	return b
 }
 
 // forBoth runs f with the system's notifications and with polling.

@@ -12,12 +12,15 @@ go get github.com/ironpark/fswatch
 ```go
 w := fswatch.New(fswatch.Options{
 	Recursive: true,
-	Ignore:    fswatch.DefaultIgnore().Match,
+	Ignore:    fswatch.DefaultIgnore(),
 })
 w.Add(dir)
 
 out := make(chan fswatch.Batch)
-go w.Run(ctx, out)
+go func() {
+	defer close(out)
+	w.Run(ctx, out)
+}()
 for b := range out {
 	for _, e := range b.Changes {
 		fmt.Println(e.Op, e.Path)

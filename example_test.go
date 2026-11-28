@@ -18,15 +18,18 @@ func Example() {
 
 	w := fswatch.New(fswatch.Options{
 		Recursive: true,
-		Ignore:    fswatch.DefaultIgnore().Match,
+		Ignore:    fswatch.DefaultIgnore(),
 	})
 	w.Add(dir)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out := make(chan fswatch.Batch)
-	go w.Run(ctx, out)
-	time.Sleep(100 * time.Millisecond) // for the example: let Run start
+	go func() {
+		defer close(out)
+		w.Run(ctx, out)
+	}()
+	<-w.Ready()
 
 	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("hello"), 0o644)
 	os.WriteFile(filepath.Join(dir, "notes.txt~"), []byte("backup"), 0o644)
@@ -34,6 +37,9 @@ func Example() {
 	b := <-out
 	for _, e := range b.Changes {
 		fmt.Println(e.Op, filepath.Base(e.Path))
+	}
+	cancel()
+	for range out {
 	}
 	// Output:
 	// create notes.txt

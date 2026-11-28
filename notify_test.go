@@ -275,4 +275,11 @@ func TestRoots(t *testing.T) {
 	if !within(sep, p("/a")) || within(p("/a/b"), p("/a/bc")) || !within(p("/a/b"), p("/a/b/c")) {
 		t.Error("within is wrong")
 	}
+	if got := roots([]string{"-foo", ".", "sub", ""}); !slices.Equal(got, []string{"."}) {
+		t.Errorf("relative roots = %v, want [.]", got)
+	}
+	if !within(".", ".") || !within(".", "a") || !within(".", p("a/b")) ||
+		within(".", "..") || within(".", p("../a")) || within(".", p("/a")) || within(".", "") {
+		t.Error("within for '.' is wrong")
+	}
 }

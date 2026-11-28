@@ -227,13 +227,19 @@ func (s *fsevents) watch(dirs []string) error {
 		}
 	}()
 	for _, r := range rs {
-		if rp, err := filepath.EvalSymlinks(r); err == nil && rp != r {
-			real = append(real, [2]string{rp, r})
-		}
 		if strings.IndexByte(r, 0) >= 0 {
 			continue
 		}
-		c := fse.cfString(0, r, cfStringEncodingUTF8)
+		abs := r
+		if !filepath.IsAbs(r) {
+			if a, err := filepath.Abs(r); err == nil {
+				abs = a
+			}
+		}
+		if rp := evalExistingSymlinks(abs); rp != r {
+			real = append(real, [2]string{rp, r})
+		}
+		c := fse.cfString(0, abs, cfStringEncodingUTF8)
 		if c == 0 {
 			return fmt.Errorf("FSEvents: cannot make a string of %s", r)
 		}
@@ -289,6 +295,26 @@ func stopStream(stream uintptr) {
 	fse.stop(stream)
 	fse.invalidate(stream)
 	fse.release(stream)
+}
+
+// evalExistingSymlinks resolves symbolic links in path, or in its longest
+// existing ancestor when path itself does not exist yet.
+func evalExistingSymlinks(path string) string {
+	var tail []string
+	for cur := path; ; {
+		if rp, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				rp = filepath.Join(rp, tail[i])
+			}
+			return rp
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func (s *fsevents) close() {
