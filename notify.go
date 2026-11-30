@@ -106,8 +106,8 @@ func (q *queue) take() ([]string, bool, error) {
 
 // roots returns the fewest directories whose trees hold every one of dirs:
 // dirs without those below another of them. A directory reached through a
-// symbolic link whose real path lies outside its lexical ancestor's real
-// path is kept, so recursive sources watch the link's target as well.
+// symbolic link below its lexical ancestor is kept, so recursive sources
+// watch the link's target and rewrite its paths back through the link.
 func roots(dirs []string) []string {
 	s := make([]string, 0, len(dirs))
 	for _, d := range dirs {
@@ -135,7 +135,7 @@ func roots(dirs []string) []string {
 				top.real = resolveRootPath(top.path, cache)
 			}
 			dReal := resolveRootPath(d, cache)
-			if within(top.real, dReal) {
+			if rel, ok := relBelow(top.path, d); ok && dReal == filepath.Join(top.real, rel) {
 				continue
 			}
 			out = append(out, d)

@@ -1851,3 +1851,147 @@ func TestSyncMidFlightCancellations(t *testing.T) {
 		}
 	})
 }
+
+// Watching a root whose ancestor path contains an ignored segment (e.g.
+// $TMP/node_modules/mypkg) with DefaultIgnore() still reports changes inside
+// mypkg while ignoring mypkg/node_modules/... for both Sync and Run.
+func TestWatcherIgnoredAncestorRoot(t *testing.T) {
+	base := t.TempDir()
+	pkg := filepath.Join(base, "node_modules", "mypkg")
+	mkfiles(t, pkg, map[string]string{
+		"src/main.go":         "package main\n",
+		"node_modules/d/x.js": "x\n",
+	})
+	mainGo := filepath.Join(pkg, "src", "main.go")
+	nestedIgnored := filepath.Join(pkg, "node_modules", "d", "x.js")
+
+	// Idle Sync mode.
+	wSync := New(Options{NoNotify: true, Recursive: true, Ignore: DefaultIgnore(), Steady: -1})
+	wSync.Add(pkg)
+	// pkg, pkg/src, pkg/src/main.go (pkg/node_modules/... is ignored).
+	if wSync.Len() != 3 {
+		t.Fatalf("Sync watcher Len = %d, want 3", wSync.Len())
+	}
+	touch(t, mainGo, "package main // sync\n")
+	touch(t, nestedIgnored, "y\n")
+	if got := mustSync(t, wSync).Changes; !slices.Equal(got, []Event{ev(Write, mainGo)}) {
+		t.Fatalf("Sync got %v, want Write(%s)", got, mainGo)
+	}
+
+	// Active Run mode (notified with Rescan disabled + polling).
+	forBoth(t, func(t *testing.T, poll bool) {
+		o := testOptions(t, poll)
+		o.Recursive = true
+		o.Ignore = DefaultIgnore()
+		if !poll {
+			o.Rescan = -1
+		}
+		w := New(o)
+		w.Add(pkg)
+		out := start(t, w)
+
+		added := filepath.Join(pkg, "src", "new.go")
+		write(t, added, "package main\n")
+		expect(t, out, "new file under ignored-ancestor root", ev(Create, added))
+
+		write(t, nestedIgnored, "z\n")
+		write(t, filepath.Join(pkg, "node_modules", "d", "new.js"), "n\n")
+		none(t, out, "nested node_modules below root")
+
+		remove(t, added)
+		expect(t, out, "removed file under ignored-ancestor root", ev(Remove, added))
+	})
+}
+
+// Watching a symlinked directory root receives OS notifications for edits
+// inside the link target without relying on periodic rescans.
+func TestWatcherSymlinkRootNotifications(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	linkDir := filepath.Join(base, "link")
+	mkfiles(t, realDir, map[string]string{"a.txt": "v1"})
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	o := testOptions(t, false)
+	o.Recursive = true
+	o.Rescan = -1 // must wake purely from OS notifications
+	w := New(o)
+	w.Add(linkDir)
+	out := start(t, w)
+
+	a := filepath.Join(linkDir, "a.txt")
+	write(t, a, "v2")
+	expect(t, out, "edit inside symlinked root", ev(Write, a))
+
+	sub := filepath.Join(linkDir, "sub")
+	b := filepath.Join(sub, "b.txt")
+	mkdir(t, sub)
+	write(t, b, "hello")
+	expect(t, out, "create below symlinked root", dirEv(Create, sub), ev(Create, b))
+}
+
+type parentWatchCall struct {
+	entryDirs  []string
+	parentDirs []string
+}
+
+type mockParentSource struct {
+	*fakeSource
+	calls chan parentWatchCall
+}
+
+func (m *mockParentSource) watchWithParents(dirs, parents []string) error {
+	m.calls <- parentWatchCall{
+		entryDirs:  slices.Clone(dirs),
+		parentDirs: slices.Clone(parents),
+	}
+	return nil
+}
+
+// Watcher splits entry directories from root-parent directories when the
+// source implements parentWatcher.
+func TestWatcherParentWatcherSeparation(t *testing.T) {
+	base := t.TempDir()
+	mkfiles(t, base, map[string]string{
+		"sub/a.txt":   "a",
+		"other/b.txt": "b",
+	})
+	sub := filepath.Join(base, "sub")
+	other := filepath.Join(base, "other")
+	bFile := filepath.Join(other, "b.txt")
+
+	src := &mockParentSource{
+		fakeSource: newFakeSource(),
+		calls:      make(chan parentWatchCall, 16),
+	}
+	w := New(Options{Recursive: true, Settle: -1, Rescan: -1})
+	w.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
+	w.Add(sub, bFile)
+	_ = start(t, w)
+
+	got := <-src.calls
+	wantEntries := []string{sub}
+	wantParents := []string{base, other}
+	slices.Sort(wantParents)
+	if !slices.Equal(got.entryDirs, wantEntries) || !slices.Equal(got.parentDirs, wantParents) {
+		t.Fatalf("initial watchWithParents = entries:%v parents:%v, want entries:%v parents:%v",
+			got.entryDirs, got.parentDirs, wantEntries, wantParents)
+	}
+
+	// Adding base recursively promotes base and other into entryDirs; only
+	// base's parent remains in parentDirs.
+	w.Add(base)
+	got = <-src.calls
+	wantEntries = []string{base, other, sub}
+	slices.Sort(wantEntries)
+	wantParents = []string{filepath.Dir(base)}
+	if !slices.Equal(got.entryDirs, wantEntries) || !slices.Equal(got.parentDirs, wantParents) {
+		t.Fatalf("after Add(base) watchWithParents = entries:%v parents:%v, want entries:%v parents:%v",
+			got.entryDirs, got.parentDirs, wantEntries, wantParents)
+	}
+}

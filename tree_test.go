@@ -420,3 +420,53 @@ func TestTreeLostEmptyRootsAndGitIgnoreFiltering(t *testing.T) {
 		t.Fatal("external Ignore.Reset() did not trigger Tree rewatch")
 	}
 }
+
+// Watching a Tree root whose ancestor path contains an ignored segment (e.g.
+// $TMP/node_modules/mypkg) with DefaultIgnore() still reports changes inside
+// mypkg while ignoring mypkg/node_modules/...
+func TestTreeIgnoredAncestorRoot(t *testing.T) {
+	base := t.TempDir()
+	pkg := filepath.Join(base, "node_modules", "mypkg")
+	mkfiles(t, pkg, map[string]string{
+		"src/main.go":         "package main\n",
+		"node_modules/d/x.js": "x\n",
+	})
+
+	tree := NewTree(TreeOptions{Ignore: DefaultIgnore(), Settle: 50 * time.Millisecond})
+	tree.Add(pkg)
+	out := runTree(t, tree)
+
+	touch(t, filepath.Join(pkg, "src", "main.go"), "package main // updated\n")
+	told(t, out, pkg)
+	settled(out)
+
+	touch(t, filepath.Join(pkg, "node_modules", "d", "x.js"), "ignored\n")
+	treeQuiet(t, out)
+}
+
+func TestTreeGitIgnoreAffectsRelativeRoot(t *testing.T) {
+	dir := t.TempDir()
+	mkfiles(t, dir, map[string]string{
+		".gitignore":       "*.log\n",
+		"build/.gitignore": "*.o\n",
+		"sub/.gitignore":   "*.tmp\n",
+	})
+	t.Chdir(dir)
+
+	ig := mustNewIgnore(t, IgnoreOptions{Defaults: true, Dirs: []string{"build"}, Git: true})
+	tree := NewTree(TreeOptions{Ignore: ig})
+	roots := []string{"."}
+
+	if !tree.gitIgnoreAffects(ig, roots, ".gitignore") {
+		t.Error("gitIgnoreAffects(., .gitignore) = false, want true")
+	}
+	if !tree.gitIgnoreAffects(ig, roots, filepath.Join("sub", ".gitignore")) {
+		t.Error("gitIgnoreAffects(., sub/.gitignore) = false, want true")
+	}
+	if tree.gitIgnoreAffects(ig, roots, filepath.Join("build", ".gitignore")) {
+		t.Error("gitIgnoreAffects(., build/.gitignore) = true, want false (excluded by Dirs)")
+	}
+	if tree.gitIgnoreAffects(ig, roots, filepath.Join("node_modules", "pkg", ".gitignore")) {
+		t.Error("gitIgnoreAffects(., node_modules/pkg/.gitignore) = true, want false")
+	}
+}

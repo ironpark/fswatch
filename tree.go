@@ -235,7 +235,9 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 	if open == nil {
 		open = newSource
 	}
-	src, err := open(true, func(dir string) bool { return t.ignored(dir, true) })
+	src, err := open(true, func(dir string) bool {
+		return t.ignoredBelow(t.rootFor(dir), dir, true)
+	})
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	}
@@ -419,7 +421,7 @@ func bestRoot(roots []string, path string) string {
 }
 
 // gitIgnoreAffects reports whether path is a git ignore rules file within
-// roots that is not excluded by ig's fixed rules (Patterns or Dirs).
+// roots that is not excluded below its watched root.
 func (t *Tree) gitIgnoreAffects(ig *Ignore, roots []string, path string) bool {
 	if path == "" || !isGitIgnoreFile(path) {
 		return false
@@ -430,27 +432,17 @@ func (t *Tree) gitIgnoreAffects(ig *Ignore, roots []string, path string) bool {
 		return false
 	}
 	target := path
+	targetIsDir := false
 	if filepath.Base(target) != ".gitignore" {
 		// .git/info/exclude: check the directory containing .git, since
 		// ".git" itself is typically in fixed Patterns.
 		target = filepath.Dir(filepath.Dir(filepath.Dir(target)))
+		targetIsDir = true
 	}
 	if target == best {
 		return true
 	}
-	rel, err := filepath.Rel(best, target)
-	if err != nil {
-		return false
-	}
-	if matchAny(ig.o.Patterns, rel) {
-		return false
-	}
-	for _, d := range ig.o.Dirs {
-		if within(d, target) && !within(d, best) {
-			return false
-		}
-	}
-	return true
+	return !ig.ignoreBelow(best, target, targetIsDir)
 }
 
 // rootOf is the directory of roots path is below, unless it is ignored,
@@ -476,11 +468,18 @@ func (t *Tree) rootOf(roots []string, path string) (string, bool) {
 	p := best
 	for el := range strings.SplitSeq(rel, string(filepath.Separator)) {
 		p = filepath.Join(p, el)
-		if t.ignored(p, p != path || isDir(p)) {
+		if t.ignoredBelow(best, p, p != path || isDir(p)) {
 			return "", false
 		}
 	}
 	return best, true
+}
+
+func (t *Tree) rootFor(path string) string {
+	t.mu.Lock()
+	roots := t.roots
+	t.mu.Unlock()
+	return bestRoot(roots, filepath.Clean(path))
 }
 
 func (t *Tree) ignoreRules() *Ignore {
@@ -490,8 +489,14 @@ func (t *Tree) ignoreRules() *Ignore {
 	return nil
 }
 
-func (t *Tree) ignored(path string, isDir bool) bool {
-	return t.o.Ignore != nil && t.o.Ignore.Ignore(path, isDir)
+func (t *Tree) ignoredBelow(root, path string, isDir bool) bool {
+	if t.o.Ignore == nil {
+		return false
+	}
+	if ig := t.ignoreRules(); ig != nil {
+		return ig.ignoreBelow(root, path, isDir)
+	}
+	return t.o.Ignore.Ignore(path, isDir)
 }
 
 // A treeSource is a source that follows a directory's tree only by

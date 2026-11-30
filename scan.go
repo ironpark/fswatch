@@ -63,16 +63,22 @@ type delta struct {
 	gen      uint64
 }
 
+// dirRoot pairs a directory to scan with the deepest watched root containing it.
+type dirRoot struct {
+	dir  string
+	root string
+}
+
 // dirListing is the outcome of reading and filtering a directory outside w.mu.
 type dirListing struct {
 	entries map[string]bool
 	err     error
 }
 
-// scanDir reads dir's entries and filters out ignored paths. w.mu must NOT
-// be held so Ignore callbacks (which may call Watcher.Len) never deadlock
-// and slow disk or git calls do not stall other operations.
-func (w *Watcher) scanDir(dir string) dirListing {
+// scanDir reads dir's entries and filters out ignored paths below root.
+// w.mu must NOT be held so Ignore callbacks (which may call Watcher.Len)
+// never deadlock and slow disk or git calls do not stall other operations.
+func (w *Watcher) scanDir(root, dir string) dirListing {
 	des, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -81,6 +87,22 @@ func (w *Watcher) scanDir(dir string) dirListing {
 		return dirListing{err: err}
 	}
 	out := make(map[string]bool, len(des))
+	if ig := w.ignoreRules(); ig != nil {
+		names := make([]string, len(des))
+		isDirs := make([]bool, len(des))
+		for i, de := range des {
+			names[i] = de.Name()
+			isDirs[i] = de.IsDir()
+		}
+		ignored := ig.ignoredEntries(root, dir, names, isDirs)
+		for i, name := range names {
+			if ignored[i] {
+				continue
+			}
+			out[filepath.Join(dir, name)] = isDirs[i]
+		}
+		return dirListing{entries: out}
+	}
 	for _, de := range des {
 		p := filepath.Join(dir, de.Name())
 		d := de.IsDir()
@@ -124,10 +146,11 @@ func (w *Watcher) addFileLocked(p string, st stamp) uint64 {
 }
 
 // missingDirsLocked returns reachable directories that are not yet in
-// w.entries. w.mu is held.
-func (w *Watcher) missingDirsLocked() []string {
+// w.entries, each paired with the deepest watched root containing it.
+// w.mu is held.
+func (w *Watcher) missingDirsLocked() []dirRoot {
 	reach := make(map[string]bool, len(w.entries))
-	var missing []string
+	var missing []dirRoot
 	var visit func(dir string)
 	visit = func(dir string) {
 		if reach[dir] {
@@ -136,7 +159,7 @@ func (w *Watcher) missingDirsLocked() []string {
 		reach[dir] = true
 		ents, ok := w.entries[dir]
 		if !ok {
-			missing = append(missing, dir)
+			missing = append(missing, dirRoot{dir: dir, root: w.rootForLocked(dir)})
 			return
 		}
 		if !w.o.Recursive {
@@ -229,14 +252,14 @@ func (w *Watcher) reconcile() (added []seenStamp, dropped map[string]stamp) {
 		w.mu.Unlock()
 
 		listings := make([]dirListing, len(missing))
-		for i, d := range missing {
-			listings[i] = w.scanDir(d)
+		for i, m := range missing {
+			listings[i] = w.scanDir(m.root, m.dir)
 		}
 
 		w.mu.Lock()
-		for i, d := range missing {
-			if _, ok := w.entries[d]; !ok {
-				w.applyDirListing(d, listings[i])
+		for i, m := range missing {
+			if _, ok := w.entries[m.dir]; !ok {
+				w.applyDirListing(m.dir, listings[i])
 			}
 		}
 		w.mu.Unlock()
@@ -453,23 +476,23 @@ func (w *Watcher) absorbLocked(changed []seenStamp, full bool, relist map[string
 func (w *Watcher) relistDirs(relist map[string]bool, ds []delta) []delta {
 	if len(relist) > 0 {
 		w.mu.Lock()
-		dirs := make([]string, 0, len(relist))
+		dirs := make([]dirRoot, 0, len(relist))
 		for d := range relist {
 			if _, listed := w.entries[d]; listed {
-				dirs = append(dirs, d)
+				dirs = append(dirs, dirRoot{dir: d, root: w.rootForLocked(d)})
 			}
 		}
 		w.mu.Unlock()
 
 		listings := make([]dirListing, len(dirs))
-		for i, d := range dirs {
-			listings[i] = w.scanDir(d)
+		for i, dr := range dirs {
+			listings[i] = w.scanDir(dr.root, dr.dir)
 		}
 
 		w.mu.Lock()
-		for i, d := range dirs {
-			if _, listed := w.entries[d]; listed {
-				w.applyDirListing(d, listings[i])
+		for i, dr := range dirs {
+			if _, listed := w.entries[dr.dir]; listed {
+				w.applyDirListing(dr.dir, listings[i])
 			}
 		}
 		w.mu.Unlock()

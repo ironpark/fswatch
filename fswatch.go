@@ -404,6 +404,34 @@ func (w *Watcher) ignored(path string, isDir bool) bool {
 	return w.o.Ignore != nil && w.o.Ignore.Ignore(path, isDir)
 }
 
+func (w *Watcher) ignoredBelow(root, path string, isDir bool) bool {
+	if w.o.Ignore == nil {
+		return false
+	}
+	if ig := w.ignoreRules(); ig != nil {
+		return ig.ignoreBelow(root, path, isDir)
+	}
+	return w.o.Ignore.Ignore(path, isDir)
+}
+
+// rootForLocked returns the deepest watched root containing path, or "".
+// w.mu is held.
+func (w *Watcher) rootForLocked(path string) string {
+	best := ""
+	for r := range w.roots {
+		if within(r, path) && (best == "" || (r != best && within(best, r))) {
+			best = r
+		}
+	}
+	return best
+}
+
+func (w *Watcher) rootFor(path string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.rootForLocked(filepath.Clean(path))
+}
+
 // Add watches paths as well. Empty strings are ignored. Each is stamped
 // as it is now, a directory's entries with it, and is not reported for
 // existing; a path that does not exist yet is reported when it appears.
@@ -863,9 +891,9 @@ func (l *runLoop) rewatch() bool {
 	w := l.w
 	w.mu.Lock()
 	s := w.shape
-	var dirs []string
+	var entryDirs, parentDirs []string
 	if s != l.watchShape && l.src != nil {
-		dirs = w.dirs()
+		entryDirs, parentDirs = w.dirs()
 	}
 	w.mu.Unlock()
 	if s == l.watchShape {
@@ -873,7 +901,17 @@ func (l *runLoop) rewatch() bool {
 	}
 	l.watchShape = s
 	if l.src != nil {
-		if err := l.src.watch(dirs); err != nil {
+		var err error
+		if pw, ok := l.src.(parentWatcher); ok {
+			err = pw.watchWithParents(entryDirs, parentDirs)
+		} else {
+			dirs := make([]string, 0, len(entryDirs)+len(parentDirs))
+			dirs = append(dirs, entryDirs...)
+			dirs = append(dirs, parentDirs...)
+			slices.Sort(dirs)
+			err = l.src.watch(dirs)
+		}
+		if err != nil {
 			l.fallBack(err)
 		}
 	}
@@ -1013,7 +1051,9 @@ func (w *Watcher) openSource() source {
 		w.tracef("polling every %s, as asked", w.o.Poll)
 		return nil
 	}
-	src, err := w.newSource(w.o.Recursive, func(dir string) bool { return w.ignored(dir, true) })
+	src, err := w.newSource(w.o.Recursive, func(dir string) bool {
+		return w.ignoredBelow(w.rootFor(dir), dir, true)
+	})
 	if err != nil {
 		w.logf("%v; looking for changes every %s instead", err, w.o.Poll)
 		return nil
@@ -1033,23 +1073,31 @@ func (l *runLoop) fallBack(err error) {
 	}
 }
 
-// dirs returns the directories whose entries are of interest to a
-// source: each directory whose entries are watched, and the directory of
-// each path given, where it would appear or go. w.mu is held.
-func (w *Watcher) dirs() []string {
-	set := make(map[string]bool, len(w.entries)+len(w.roots))
+// dirs returns the directories whose entries are watched and the parent
+// directories of roots not already among them (watched only for a root
+// appearing or disappearing). Both slices are sorted and disjoint. w.mu is held.
+func (w *Watcher) dirs() (entryDirs, parentDirs []string) {
+	entryDirs = make([]string, 0, len(w.entries))
 	for d := range w.entries {
-		set[d] = true
+		entryDirs = append(entryDirs, d)
 	}
+	slices.Sort(entryDirs)
+
+	parents := make(map[string]bool, len(w.roots))
 	for r := range w.roots {
-		set[filepath.Dir(r)] = true
+		p := filepath.Dir(r)
+		if _, listed := w.entries[p]; !listed {
+			parents[p] = true
+		}
 	}
-	out := make([]string, 0, len(set))
-	for d := range set {
-		out = append(out, d)
+	if len(parents) > 0 {
+		parentDirs = make([]string, 0, len(parents))
+		for p := range parents {
+			parentDirs = append(parentDirs, p)
+		}
+		slices.Sort(parentDirs)
 	}
-	slices.Sort(out)
-	return out
+	return entryDirs, parentDirs
 }
 
 // relevant reports whether paths, as a source reported them, are worth a
@@ -1057,7 +1105,11 @@ func (w *Watcher) dirs() []string {
 // is not ignored and is in a directory whose entries are.
 func (w *Watcher) relevant(paths []string) (scan bool, relist map[string]bool) {
 	relist = map[string]bool{}
-	var maybe []string
+	type candidate struct {
+		path string
+		root string
+	}
+	var maybe []candidate
 	w.mu.Lock()
 	for _, p := range paths {
 		p = filepath.Clean(p)
@@ -1069,14 +1121,14 @@ func (w *Watcher) relevant(paths []string) (scan bool, relist map[string]bool) {
 			continue
 		}
 		if _, listed := w.entries[filepath.Dir(p)]; listed {
-			maybe = append(maybe, p)
+			maybe = append(maybe, candidate{path: p, root: w.rootForLocked(p)})
 		}
 	}
 	w.mu.Unlock()
-	for _, p := range maybe {
-		if !w.ignored(p, isDir(p)) {
+	for _, c := range maybe {
+		if !w.ignoredBelow(c.root, c.path, isDir(c.path)) {
 			scan = true
-			relist[filepath.Dir(p)] = true
+			relist[filepath.Dir(c.path)] = true
 		}
 	}
 	return scan, relist
