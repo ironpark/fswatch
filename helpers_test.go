@@ -192,3 +192,15 @@ func (f *fakeSource) close()                    { close(f.closed) }
 func withFake(w *Watcher, src *fakeSource) {
 	w.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
 }
+
+func waitUntil(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}

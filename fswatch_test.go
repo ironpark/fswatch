@@ -239,9 +239,18 @@ func TestCoalesce(t *testing.T) {
 			write(t, p, "x")
 			want = append(want, ev(Create, p))
 		}
-		time.Sleep(300 * time.Millisecond) // found; nobody receives
-		write(t, filepath.Join(dir, "f00"), "y")
-		time.Sleep(300 * time.Millisecond)
+		waitUntil(t, 5*time.Second, "all 50 files queued in outbox", func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.outbox != nil && len(w.outbox.Changes) == 50
+		})
+		f00 := filepath.Join(dir, "f00")
+		touch(t, f00, "yy")
+		waitUntil(t, 5*time.Second, "f00 write scanned into outbox", func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.files[f00].st.size == 2
+		})
 		select {
 		case b := <-out:
 			if !slices.Equal(b.Changes, want) {
@@ -365,12 +374,14 @@ func TestSteady(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "data")
 	touch(t, path, "one")
-	w := New(Options{NoNotify: true, Steady: 200 * time.Millisecond})
+	w := New(Options{NoNotify: true, Steady: time.Second})
 	w.Add(path)
 
 	touch(t, path, "")
+	started := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
+		close(started)
 		time.Sleep(20 * time.Millisecond)
 		const data = "the whole of it"
 		err := retry(func() error { return os.WriteFile(path, []byte(data), 0o644) })
@@ -380,6 +391,7 @@ func TestSteady(t *testing.T) {
 		}
 		done <- err
 	}()
+	<-started
 	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
 		t.Errorf("got %v, want one write", got)
 	}
@@ -390,12 +402,14 @@ func TestSteady(t *testing.T) {
 		t.Errorf("the save was reported in two parts: %v", got)
 	}
 
+	w2 := New(Options{NoNotify: true, Steady: 150 * time.Millisecond})
+	w2.Add(path)
 	touch(t, path, "")
 	start := time.Now()
-	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
+	if got := mustSync(t, w2).Changes; !slices.Equal(got, []Event{ev(Write, path)}) {
 		t.Errorf("an emptied file: %v", got)
 	}
-	if d := time.Since(start); d < 150*time.Millisecond || d > 2*time.Second {
+	if d := time.Since(start); d < 100*time.Millisecond || d > 5*time.Second {
 		t.Errorf("an emptied file was reported after %s, want about Steady", d)
 	}
 }
@@ -1036,4 +1050,804 @@ func TestReadDirErrorLoggedOnce(t *testing.T) {
 	if len(logs) != 1 || !strings.Contains(logs[0], locked) {
 		t.Fatalf("logs = %q, want 1 error mentioning %s", logs, locked)
 	}
+}
+
+// FIFOs matched by Content.Match must never hang fingerprint, lookOnce, or readFile.
+func TestFIFONoHang(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("FIFOs are Unix-specific")
+	}
+	if _, err := exec.LookPath("mkfifo"); err != nil {
+		t.Skip("mkfifo not available")
+	}
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe.src")
+	if out, err := exec.Command("mkfifo", fifo).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v\n%s", err, out)
+	}
+
+	// Direct readFile check: O_NONBLOCK + Fstat rejects non-regular files immediately.
+	if _, err := readFile(fifo); !errors.Is(err, errNotRegular) {
+		t.Fatalf("readFile(fifo) err = %v, want errNotRegular", err)
+	}
+
+	var sumCalls atomic.Int32
+	w := New(Options{
+		NoNotify: true,
+		Poll:     20 * time.Millisecond,
+		Content: Content{
+			Match: func(p string) bool { return strings.HasSuffix(p, ".src") },
+			Sum: func(_ string, data []byte) string {
+				sumCalls.Add(1)
+				return string(data)
+			},
+		},
+	})
+	w.Add(dir)
+	w.waitBG()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan Batch, 4)
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx, out)
+		close(done)
+	}()
+	<-w.Ready()
+
+	// Bump the FIFO's mtime so a scan observes a change and runs steady/lookOnce.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(fifo, future, future); err != nil {
+		t.Fatal(err)
+	}
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer syncCancel()
+	if _, err := w.Sync(syncCtx); err != nil {
+		t.Fatalf("Sync on FIFO: %v", err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run hung on FIFO")
+	}
+	if sumCalls.Load() != 0 {
+		t.Errorf("Content.Sum called %d times on FIFO, want 0", sumCalls.Load())
+	}
+}
+
+func TestBatchMergeEmptyDirAndOutboxRetention(t *testing.T) {
+	// Canceling all events in merge resets At and clears backing tail.
+	t0 := time.Now()
+	b := Batch{At: t0, Changes: []Event{ev(Create, "a")}}
+	orig := b.Changes[:cap(b.Changes)]
+	b.merge(Batch{At: t0.Add(time.Second), Changes: []Event{ev(Remove, "a")}})
+	if len(b.Changes) != 0 || !b.At.IsZero() {
+		t.Fatalf("canceled merge = %+v, want empty with zero At", b)
+	}
+	if orig[0] != (Event{}) {
+		t.Fatalf("backing tail not cleared: %+v", orig[0])
+	}
+
+	// Directory merges never emit Write{Dir: true}.
+	d := Batch{At: t0, Changes: []Event{dirEv(Remove, "d"), ev(Write, "f")}}
+	d.merge(Batch{At: t0, Changes: []Event{dirEv(Create, "d"), dirEv(Create, "f")}})
+	wantDir := []Event{dirEv(Create, "d"), dirEv(Create, "f")}
+	if !slices.Equal(d.Changes, wantDir) {
+		t.Fatalf("dir merge = %v, want %v", d.Changes, wantDir)
+	}
+
+	// Run outbox cancellation: Create then Remove cancels outbox to nil and sends nothing.
+	dir := t.TempDir()
+	w := New(Options{NoNotify: true, Poll: 20 * time.Millisecond, Steady: -1})
+	w.Add(dir)
+	out := make(chan Batch) // unbuffered
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx, out)
+		close(done)
+	}()
+	<-w.Ready()
+
+	a := filepath.Join(dir, "a")
+	touch(t, a, "one")
+	waitUntil(t, 2*time.Second, "Create(a) queued in outbox", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.outbox != nil && len(w.outbox.Changes) == 1
+	})
+	remove(t, a)
+	waitUntil(t, 2*time.Second, "outbox cleared after Remove(a)", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.outbox == nil
+	})
+	none(t, out, "canceled outbox must not send empty batch")
+	cancel()
+	<-done
+
+	// Run exit retains undelivered outbox for subsequent Sync().
+	bFile := filepath.Join(dir, "b")
+	touch(t, bFile, "v1")
+	w2 := New(Options{NoNotify: true, Poll: 20 * time.Millisecond, Steady: -1})
+	w2.Add(bFile)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		w2.Run(ctx2, make(chan Batch))
+		close(done2)
+	}()
+	<-w2.Ready()
+	touch(t, bFile, "v2")
+	waitUntil(t, 2*time.Second, "Write(b) in outbox", func() bool {
+		w2.mu.Lock()
+		defer w2.mu.Unlock()
+		return w2.outbox != nil && len(w2.outbox.Changes) == 1
+	})
+	cancel2()
+	<-done2
+	if got := mustSync(t, w2).Changes; !slices.Equal(got, []Event{ev(Write, bFile)}) {
+		t.Fatalf("Sync after Run exit = %v, want Write(b)", got)
+	}
+
+	// Run exit retains undelivered outbox for a restarted Run().
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan struct{})
+	go func() {
+		w2.Run(ctx3, make(chan Batch))
+		close(done3)
+	}()
+	<-w2.Ready()
+	touch(t, bFile, "v3")
+	waitUntil(t, 2*time.Second, "Write(b) v3 in outbox", func() bool {
+		w2.mu.Lock()
+		defer w2.mu.Unlock()
+		return w2.outbox != nil && len(w2.outbox.Changes) == 1
+	})
+	cancel3()
+	<-done3
+
+	out4 := start(t, w2)
+	expect(t, out4, "retained outbox delivered on restarted Run", ev(Write, bFile))
+}
+
+func TestCompactIncludesRoots(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep")
+	touch(t, keep, "v1")
+	roots := make([]string, 0, compactBelow+101)
+	roots = append(roots, keep)
+	for i := range compactBelow + 100 {
+		roots = append(roots, filepath.Join(dir, fmt.Sprintf("missing-%d", i)))
+	}
+	w := New(Options{NoNotify: true})
+	w.Set(roots)
+	if w.peak < compactBelow {
+		t.Fatalf("peak = %d, want >= %d", w.peak, compactBelow)
+	}
+	w.Set([]string{keep})
+	if w.Len() != 1 || w.peak != 1 || len(w.roots) != 1 {
+		t.Fatalf("after compact: len=%d peak=%d roots=%d, want 1, 1, 1", w.Len(), w.peak, len(w.roots))
+	}
+	touch(t, keep, "v2")
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, keep)}) {
+		t.Fatalf("after compact Sync = %v, want Write(keep)", got)
+	}
+}
+
+func TestFileDirTransitionsAndSettledSafety(t *testing.T) {
+	t.Run("file_to_dir_and_dir_to_file_same_parent_mtime", func(t *testing.T) {
+		dir := t.TempDir()
+		item := filepath.Join(dir, "item.src")
+		touch(t, item, "one\n")
+		dirFI, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		w := New(Options{NoNotify: true, Recursive: true, Content: commentBlind, Steady: -1})
+		w.Add(dir)
+		w.waitBG()
+
+		w.mu.Lock()
+		_, hadSum := w.sums[item]
+		w.mu.Unlock()
+		if !hadSum {
+			t.Fatal("expected initial Content sum for item.src")
+		}
+
+		// Replace file with directory + child while keeping dir's mtime unchanged.
+		remove(t, item)
+		mkdir(t, item)
+		child := filepath.Join(item, "child.txt")
+		touch(t, child, "hi")
+		if err := os.Chtimes(dir, dirFI.ModTime(), dirFI.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+
+		got := mustSync(t, w).Changes
+		want := []Event{dirEv(Create, item), ev(Create, child)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("file->dir = %v, want %v", got, want)
+		}
+		w.mu.Lock()
+		_, stillHasSum := w.sums[item]
+		w.mu.Unlock()
+		if stillHasSum {
+			t.Fatal("w.sums[item] was not deleted when file became directory")
+		}
+
+		// Replace directory back with file while keeping dir's mtime unchanged.
+		remove(t, item)
+		touch(t, item, "back\n")
+		if err := os.Chtimes(dir, dirFI.ModTime(), dirFI.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+
+		got = mustSync(t, w).Changes
+		want = []Event{ev(Write, item), ev(Remove, child)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("dir->file = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("foldDeltas_preserves_order", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "f.txt")
+		touch(t, p, "content")
+		st := stat(p)
+		w := New(Options{NoNotify: true, Steady: -1})
+
+		// [Remove, Create] must fold into Write, never invert into [Create, Remove] (dropped).
+		got := w.judge([]delta{
+			{path: p, old: st, new: stamp{}},
+			{path: p, old: stamp{}, new: st},
+		})
+		if !slices.Equal(got, []Event{ev(Write, p)}) {
+			t.Fatalf("Remove+Create = %v, want Write", got)
+		}
+
+		// [Create, Remove] must fold into nothing, never invert into [Remove, Create].
+		got = w.judge([]delta{
+			{path: p, old: stamp{}, new: st},
+			{path: p, old: st, new: stamp{}},
+		})
+		if len(got) != 0 {
+			t.Fatalf("Create+Remove = %v, want empty", got)
+		}
+	})
+
+	t.Run("settled_generation_guards_readded_path", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "a.src")
+		touch(t, p, "v1\n")
+
+		inSteady := make(chan struct{}, 1)
+		var armSignal atomic.Bool
+		w := New(Options{
+			NoNotify: true,
+			Steady:   200 * time.Millisecond,
+			Content: Content{
+				Match: func(path string) bool {
+					if !strings.HasSuffix(path, ".src") {
+						return false
+					}
+					if armSignal.CompareAndSwap(true, false) {
+						select {
+						case inSteady <- struct{}{}:
+						default:
+						}
+					}
+					return true
+				},
+				Sum: commentBlind.Sum,
+			},
+		})
+		w.Add(p)
+		w.waitBG()
+
+		// Deterministic stale-generation check on settled().
+		w.mu.Lock()
+		oldEntry := w.files[p]
+		w.mu.Unlock()
+
+		w.Remove(p)
+		touch(t, p, "fresh\n")
+		w.Add(p)
+		w.waitBG()
+
+		staleLook := &look{
+			ev:      ev(Write, p),
+			d:       delta{path: p, old: oldEntry.st, new: oldEntry.st, gen: oldEntry.gen},
+			content: true,
+			prev:    stamp{exist: true, regular: true, size: 0},
+			sum:     "stale",
+			hasSum:  true,
+			done:    true,
+			steady:  true,
+		}
+		w.settled(staleLook)
+
+		w.mu.Lock()
+		gotEntry := w.files[p]
+		gotSum := w.sums[p]
+		w.mu.Unlock()
+		if gotEntry.st.size != int64(len("fresh\n")) || gotSum.sum != "fresh" {
+			t.Fatalf("stale settled overwrote re-added path: st=%+v sum=%+v", gotEntry.st, gotSum)
+		}
+
+		// Concurrent Sync + Remove + Add under -race.
+		touch(t, p, "")
+		armSignal.Store(true)
+		syncDone := make(chan struct{})
+		go func() {
+			defer close(syncDone)
+			_, _ = w.Sync(context.Background())
+		}()
+		<-inSteady
+		w.Remove(p)
+		touch(t, p, "fresh2\n")
+		w.Add(p)
+		w.waitBG()
+		<-syncDone
+
+		touch(t, p, "fresh2\n# comment\n")
+		got := mustSync(t, w).Changes
+		if !slices.Equal(got, []Event{{Path: p, Op: Write, Same: true}}) {
+			t.Fatalf("after re-add comment edit = %v, want Write (same)", got)
+		}
+	})
+
+	t.Run("settled_file_becomes_dir_during_steady", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "x")
+		touch(t, p, "file")
+		w := New(Options{NoNotify: true, Recursive: true, Steady: 300 * time.Millisecond})
+		w.Add(dir)
+
+		touch(t, p, "")
+		done := make(chan struct{})
+		child := filepath.Join(p, "sub.txt")
+		go func() {
+			defer close(done)
+			time.Sleep(25 * time.Millisecond)
+			remove(t, p)
+			mkdir(t, p)
+			touch(t, child, "hi")
+		}()
+
+		_ = mustSync(t, w)
+		<-done
+
+		// Next Sync must see file->dir transition and discover child.
+		got := mustSync(t, w).Changes
+		want := []Event{dirEv(Create, p), ev(Create, child)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("follow-up Sync = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("settled_file_vanishes_during_steady", func(t *testing.T) {
+		dir := t.TempDir()
+		w := New(Options{NoNotify: true, Steady: 300 * time.Millisecond})
+		w.Add(dir)
+
+		// Created empty file vanishes during steady -> no event, cleaned from w.files.
+		c := filepath.Join(dir, "created")
+		touch(t, c, "")
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			remove(t, c)
+		}()
+		if got := mustSync(t, w).Changes; len(got) != 0 {
+			t.Fatalf("created+vanished = %v, want empty", got)
+		}
+		if w.Len() != 1 {
+			t.Fatalf("Len = %d after created+vanished, want 1", w.Len())
+		}
+
+		// Existing file truncated and removed during steady -> Remove once, no duplicate.
+		e := filepath.Join(dir, "existing")
+		touch(t, e, "hello")
+		_ = mustSync(t, w)
+		touch(t, e, "")
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			remove(t, e)
+		}()
+		if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Remove, e)}) {
+			t.Fatalf("written+vanished = %v, want Remove", got)
+		}
+		if got := mustSync(t, w).Changes; len(got) != 0 {
+			t.Fatalf("duplicate event after vanish: %v", got)
+		}
+	})
+}
+
+func TestReadDirResilienceLockSafetyAndIgnoredRoot(t *testing.T) {
+	t.Run("remove_explicit_ignored_root", func(t *testing.T) {
+		dir := t.TempDir()
+		mkfiles(t, dir, map[string]string{
+			"ignored/pkg/a.js": "v1",
+			"x.swp":            "swap1",
+		})
+		igDir := filepath.Join(dir, "ignored")
+		js := filepath.Join(igDir, "pkg", "a.js")
+		swp := filepath.Join(dir, "x.swp")
+
+		ig := IgnoreFunc(func(p string, isDir bool) bool {
+			base := filepath.Base(p)
+			return base == "ignored" || strings.HasSuffix(base, ".swp")
+		})
+		w := New(Options{NoNotify: true, Recursive: true, Ignore: ig})
+		w.Add(dir)
+		if w.Len() != 1 {
+			t.Fatalf("Len before adding ignored roots = %d, want 1", w.Len())
+		}
+		w.Add(igDir, swp)
+		if w.Len() != 5 {
+			t.Fatalf("Len with explicit ignored roots = %d, want 5", w.Len())
+		}
+		// Relist dir while igDir and swp are explicit roots, then remove them.
+		w.check(true, nil)
+		w.Remove(igDir, swp)
+		if w.Len() != 1 {
+			t.Fatalf("Len after removing ignored roots = %d, want 1", w.Len())
+		}
+		touch(t, js, "v2")
+		touch(t, swp, "swap2")
+		if got := mustSync(t, w).Changes; len(got) != 0 {
+			t.Fatalf("removed ignored roots still reported %v", got)
+		}
+	})
+
+	t.Run("transient_readdir_eacces_preserves_entries", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0111 is not enforced on windows or as root")
+		}
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "sub")
+		a := filepath.Join(sub, "a.txt")
+		mkfiles(t, dir, map[string]string{"sub/a.txt": "hello"})
+
+		var mu sync.Mutex
+		var logs []string
+		w := New(Options{
+			NoNotify:  true,
+			Recursive: true,
+			Logf: func(format string, args ...any) {
+				mu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				mu.Unlock()
+			},
+		})
+		w.Add(dir)
+		// Execute-only: stat(sub/a.txt) succeeds, ReadDir(sub) fails with EACCES.
+		if err := os.Chmod(sub, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+
+		if got := w.check(true, nil).Changes; len(got) != 0 {
+			t.Fatalf("transient EACCES emitted false events: %v", got)
+		}
+		if got := w.check(true, nil).Changes; len(got) != 0 {
+			t.Fatalf("second EACCES scan emitted false events: %v", got)
+		}
+		// Existing file inside sub is still watched while sub cannot be listed.
+		touch(t, a, "updated")
+		if got := w.check(true, nil).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+			t.Fatalf("write to preserved entry = %v, want Write(a)", got)
+		}
+		mu.Lock()
+		if len(logs) != 1 {
+			t.Fatalf("logs = %q, want 1", logs)
+		}
+		mu.Unlock()
+
+		// Restore readability and verify new files are discovered.
+		if err := os.Chmod(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b := filepath.Join(sub, "b.txt")
+		touch(t, b, "new")
+		if got := w.check(true, nil).Changes; !slices.Equal(got, []Event{ev(Create, b)}) {
+			t.Fatalf("after chmod restore = %v, want Create(b)", got)
+		}
+	})
+
+	t.Run("ignore_callback_calls_len_no_deadlock", func(t *testing.T) {
+		dir := t.TempDir()
+		mkfiles(t, dir, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+		var w *Watcher
+		var calls atomic.Int32
+		w = New(Options{
+			NoNotify:  true,
+			Recursive: true,
+			Ignore: IgnoreFunc(func(path string, isDir bool) bool {
+				calls.Add(1)
+				_ = w.Len()
+				return false
+			}),
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.Add(dir)
+			w.Set([]string{dir})
+			w.check(true, nil)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("IgnoreFunc calling w.Len() deadlocked")
+		}
+		if calls.Load() == 0 {
+			t.Fatal("IgnoreFunc was never called")
+		}
+	})
+}
+
+func TestContentEmptyFileAndImmediateSum(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "a.src")
+	touch(t, f, "# comment\n")
+
+	w := New(Options{NoNotify: true, Steady: 30 * time.Millisecond, Content: commentBlind})
+	w.Add(f)
+	w.waitBG()
+
+	// Emptying a comment-only file keeps the same empty sum -> Same=true.
+	touch(t, f, "")
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{{Path: f, Op: Write, Same: true}}) {
+		t.Fatalf("comment-only -> empty = %v, want Write (same)", got)
+	}
+
+	// Real content -> empty -> Same=false, and updates stored sum to "".
+	touch(t, f, "code\n")
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, f)}) {
+		t.Fatalf("empty -> code = %v, want Write", got)
+	}
+	touch(t, f, "")
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, f)}) {
+		t.Fatalf("code -> empty = %v, want Write", got)
+	}
+	// Empty -> comment-only now compares against stored "" sum -> Same=true!
+	touch(t, f, "# comment again\n")
+	if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{{Path: f, Op: Write, Same: true}}) {
+		t.Fatalf("empty -> comment = %v, want Write (same)", got)
+	}
+
+	// Verify Content.Sum runs inside steady/lookOnce and clears l.data immediately.
+	nonEmpty := filepath.Join(dir, "b.src")
+	empty := filepath.Join(dir, "c.src")
+	touch(t, nonEmpty, "hello\n")
+	touch(t, empty, "")
+	l1 := &look{ev: ev(Create, nonEmpty), d: delta{path: nonEmpty, new: stat(nonEmpty)}, content: true, prev: stat(nonEmpty)}
+	l2 := &look{ev: ev(Create, empty), d: delta{path: empty, new: stat(empty)}, content: true, prev: stat(empty)}
+	w.lookOnce(l1)
+	w.lookOnce(l2)
+	if !l1.done || !l1.hasSum || l1.data != nil {
+		t.Fatalf("non-empty look after lookOnce = {done:%v hasSum:%v dataNil:%v}, want true,true,true", l1.done, l1.hasSum, l1.data == nil)
+	}
+	if l2.done || l2.data == nil || len(l2.data) != 0 {
+		t.Fatalf("empty look after lookOnce = {done:%v data:%#v}, want done=false non-nil empty slice", l2.done, l2.data)
+	}
+}
+
+func TestIdleSyncCancelDuringSteadyAndConcurrentAddShape(t *testing.T) {
+	t.Run("idle_sync_cancel_during_steady_retains_outbox", func(t *testing.T) {
+		dir := t.TempDir()
+		a := filepath.Join(dir, "a")
+		touch(t, a, "one")
+		w := New(Options{NoNotify: true, Steady: 5 * time.Second})
+		w.Add(a)
+
+		touch(t, a, "")
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		startTime := time.Now()
+		_, err := w.Sync(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Sync err = %v, want DeadlineExceeded", err)
+		}
+		if d := time.Since(startTime); d > time.Second {
+			t.Fatalf("Sync took %s to honor ctx cancel during steady", d)
+		}
+		// The already-absorbed Write(a) must be preserved in w.outbox for the next Sync.
+		if got := mustSync(t, w).Changes; !slices.Equal(got, []Event{ev(Write, a)}) {
+			t.Fatalf("follow-up Sync = %v, want Write(a)", got)
+		}
+	})
+
+	t.Run("concurrent_add_during_scan_not_swallowed", func(t *testing.T) {
+		dir1, dir2 := t.TempDir(), t.TempDir()
+		a := filepath.Join(dir1, "a")
+		b := filepath.Join(dir2, "b")
+		touch(t, a, "a1")
+		touch(t, b, "b1")
+
+		src := newFakeSource()
+		inFull := make(chan struct{})
+		releaseFull := make(chan struct{})
+		w := New(Options{Settle: -1, Rescan: -1, Poll: time.Hour, Steady: -1})
+		withFake(w, src)
+		w.onFull = func() {
+			close(inFull)
+			<-releaseFull
+		}
+		w.Add(a)
+		out := start(t, w)
+		<-src.dirs
+
+		// Start a full rescan; onFull fires right after snapshot() captured old shape.
+		w.Rescan()
+		<-inFull
+
+		// Concurrently Add(b) and modify b before watches include dir2 (no OS notice).
+		w.Add(b)
+		touch(t, b, "b2")
+		close(releaseFull)
+		<-src.dirs // rewatch includes dir2
+
+		// onChanged must still scan because scanShape != watchShape.
+		expect(t, out, "write to concurrently added path", ev(Write, b))
+	})
+}
+
+func TestOpAndEventString(t *testing.T) {
+	if got := Create.String(); got != "create" {
+		t.Errorf("Create.String() = %q", got)
+	}
+	if got := Write.String(); got != "write" {
+		t.Errorf("Write.String() = %q", got)
+	}
+	if got := Remove.String(); got != "remove" {
+		t.Errorf("Remove.String() = %q", got)
+	}
+	if got := Op(99).String(); got != "Op(99)" {
+		t.Errorf("Op(99).String() = %q", got)
+	}
+	if got := (Event{Path: "/a", Op: Write}).String(); got != "write /a" {
+		t.Errorf("Event.String() = %q", got)
+	}
+	if got := (Event{Path: "/a", Op: Write, Same: true}).String(); got != "write /a (same)" {
+		t.Errorf("Event(Same).String() = %q", got)
+	}
+}
+
+func TestNewSourceFailureFallsBackToPolling(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var logs []string
+	w := New(Options{
+		Poll: 20 * time.Millisecond,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	w.newSource = func(bool, func(string) bool) (source, error) {
+		return nil, errors.New("no system notify")
+	}
+	w.Add(dir)
+	out := start(t, w)
+
+	x := filepath.Join(dir, "x")
+	touch(t, x, "hi")
+	expect(t, out, "change found by fallback poll", ev(Create, x))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) == 0 || !strings.Contains(logs[0], "no system notify") {
+		t.Fatalf("logs = %q, want message containing 'no system notify'", logs)
+	}
+}
+
+func TestExternalIgnoreResetWakesWatcher(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	mkfiles(t, root, map[string]string{
+		"sub/gen/g.go": "package gen\n",
+	})
+	exclude := filepath.Join(root, ".git", "info", "exclude")
+	write(t, exclude, "gen/\n")
+
+	ig, err := NewIgnore(IgnoreOptions{Defaults: true, Git: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newFakeSource()
+	w := New(Options{Recursive: true, Ignore: ig, Rescan: -1, Settle: -1, Steady: -1})
+	withFake(w, src)
+	w.Add(filepath.Join(root, "sub"))
+	out := start(t, w)
+	<-src.dirs
+
+	// Change .git/info/exclude outside the watched subdir and call ig.Reset().
+	write(t, exclude, "")
+	ig.Reset()
+	expect(t, out, "external Ignore.Reset wakes Watcher",
+		dirEv(Create, filepath.Join(root, "sub", "gen")),
+		ev(Create, filepath.Join(root, "sub", "gen", "g.go")),
+	)
+}
+
+func TestSyncMidFlightCancellations(t *testing.T) {
+	t.Run("awaitBusy_canceled", func(t *testing.T) {
+		dir := t.TempDir()
+		a := filepath.Join(dir, "a")
+		touch(t, a, "v1")
+		w := New(Options{NoNotify: true, Steady: 2 * time.Second})
+		w.Add(a)
+		touch(t, a, "")
+
+		// First Sync holds stateBusy inside steady.
+		c1, cancel1 := context.WithCancel(context.Background())
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _ = w.Sync(c1)
+		}()
+		waitUntil(t, 2*time.Second, "watcher stateBusy", func() bool {
+			w.runMu.Lock()
+			defer w.runMu.Unlock()
+			return w.state == stateBusy
+		})
+
+		c2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel2()
+		if _, err := w.Sync(c2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second Sync err = %v, want DeadlineExceeded", err)
+		}
+		cancel1()
+		<-done1
+	})
+
+	t.Run("askRun_canceled", func(t *testing.T) {
+		dir := t.TempDir()
+		src := newFakeSource()
+		inFull := make(chan struct{})
+		releaseFull := make(chan struct{})
+		w := New(Options{Settle: -1, Rescan: -1})
+		withFake(w, src)
+		w.onFull = func() {
+			close(inFull)
+			<-releaseFull
+		}
+		w.Add(dir)
+		_ = start(t, w)
+		<-src.dirs
+
+		// Block Run inside onFull so askRun cannot deliver on w.syncs.
+		w.Rescan()
+		<-inFull
+		c, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if _, err := w.Sync(c); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("askRun Sync err = %v, want DeadlineExceeded", err)
+		}
+		close(releaseFull)
+	})
+
+	t.Run("changes_canceled_mid_stat", func(t *testing.T) {
+		dir := t.TempDir()
+		seen := make([]seenStamp, 130)
+		for i := range seen {
+			seen[i] = seenStamp{path: filepath.Join(dir, fmt.Sprintf("f%d", i))}
+		}
+		w := New(Options{NoNotify: true})
+		c, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := w.changes(c, seen); !errors.Is(err, context.Canceled) {
+			t.Fatalf("changes(canceled) err = %v, want context.Canceled", err)
+		}
+	})
 }

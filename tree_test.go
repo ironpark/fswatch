@@ -77,8 +77,16 @@ func TestTreeTellsOfChangesBelow(t *testing.T) {
 	mkfiles(t, a, map[string]string{"src/deep/x.go": "x", "node_modules/m/i.js": "i"})
 	mkfiles(t, b, map[string]string{"y.go": "y"})
 	tree := NewTree(TreeOptions{Ignore: DefaultIgnore(), Settle: 50 * time.Millisecond})
+	rewatched := make(chan struct{}, 8)
+	tree.onRewatch = func() {
+		select {
+		case rewatched <- struct{}{}:
+		default:
+		}
+	}
 	tree.Add(a)
 	out := runTree(t, tree)
+	<-rewatched
 
 	touch(t, filepath.Join(a, "src", "deep", "x.go"), "changed")
 	got := told(t, out, a)
@@ -94,7 +102,11 @@ func TestTreeTellsOfChangesBelow(t *testing.T) {
 	treeQuiet(t, out)
 
 	tree.Set([]string{b})
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-rewatched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rewatch after Set did not complete")
+	}
 	touch(t, filepath.Join(b, "y.go"), "changed")
 	told(t, out, b)
 	settled(out)
@@ -266,4 +278,145 @@ func TestTreeGitIgnoreAutoReset(t *testing.T) {
 	// Now generated/g.go is no longer ignored and wakes tree immediately.
 	src.push(genFile)
 	told(t, out, root)
+}
+
+func TestTreeRootOfDotAndChild(t *testing.T) {
+	tree := NewTree(TreeOptions{})
+	for _, roots := range [][]string{{".", "a"}, {"a", "."}} {
+		if r, ok := tree.rootOf(roots, filepath.Join("a", "file.go")); !ok || r != "a" {
+			t.Errorf("rootOf(%v, a/file.go) = (%q, %v), want (\"a\", true)", roots, r, ok)
+		}
+		if r, ok := tree.rootOf(roots, filepath.Join("b", "file.go")); !ok || r != "." {
+			t.Errorf("rootOf(%v, b/file.go) = (%q, %v), want (\".\", true)", roots, r, ok)
+		}
+	}
+}
+
+func TestTreeRewatchPrunesPending(t *testing.T) {
+	src := newFakeSource()
+	tree := NewTree(TreeOptions{Settle: -1})
+	tree.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
+	rewatched := make(chan struct{}, 8)
+	tree.onRewatch = func() { rewatched <- struct{}{} }
+	tree.Add("/a")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan TreeBatch) // unbuffered so pending stays queued
+	done := make(chan error, 1)
+	go func() { done <- tree.Run(ctx, out) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+	<-tree.Ready()
+	<-src.dirs
+	<-rewatched
+
+	// Trigger lost event on /a while nobody receives on out.
+	src.lost()
+	// Give treeLoop a moment to settle /a into l.pending, then switch roots to /b.
+	time.Sleep(20 * time.Millisecond)
+	tree.Set([]string{"/b"})
+	<-src.dirs
+	<-rewatched
+
+	// /a was pruned (and Lost reset because pending became empty); a normal
+	// event under /b must report only /b with Lost=false.
+	src.push("/b/file.go")
+	select {
+	case b := <-out:
+		if !slices.Equal(b.Dirs, []string{"/b"}) || b.Lost {
+			t.Fatalf("batch = %+v, want Dirs=[/b] Lost=false", b)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no batch received for /b")
+	}
+}
+
+func TestTreeValidatesRoots(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "does-not-exist")
+	tree := NewTree(TreeOptions{})
+	tree.Add(missing)
+	if err := tree.Run(context.Background(), make(chan TreeBatch)); !errors.Is(err, ErrUnwatched) {
+		t.Fatalf("missing root Run err = %v, want ErrUnwatched", err)
+	}
+
+	file := filepath.Join(dir, "plain.txt")
+	touch(t, file, "hello")
+	tree2 := NewTree(TreeOptions{})
+	tree2.Add(file)
+	if err := tree2.Run(context.Background(), make(chan TreeBatch)); !errors.Is(err, ErrUnwatched) {
+		t.Fatalf("file root Run err = %v, want ErrUnwatched", err)
+	}
+}
+
+func TestTreeLostEmptyRootsAndGitIgnoreFiltering(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	mkfiles(t, root, map[string]string{
+		".gitignore":                  "ignored.txt\n",
+		"node_modules/pkg/.gitignore": "x\n",
+	})
+	ig := mustNewIgnore(t, IgnoreOptions{Defaults: true, Git: true})
+	src := newFakeSource()
+	tree := NewTree(TreeOptions{Ignore: ig, Settle: -1})
+	tree.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
+
+	// Start with no roots: lost events must not stick l.lost=true.
+	out := runTree(t, tree)
+	<-src.dirs
+	src.lost()
+	<-src.dirs // lost resets git *Ignore and rewatches
+
+	tree.Add(root)
+	<-src.dirs
+
+	// Normal change after empty-roots lost event must have Lost=false.
+	src.push(filepath.Join(root, "main.go"))
+	b := told(t, out, root)
+	if b.Lost {
+		t.Fatalf("batch after empty-roots lost had Lost=true: %+v", b)
+	}
+
+	// .gitignore inside node_modules or outside roots must NOT reset *Ignore or rewatch.
+	genBefore := ig.generation()
+	src.push(filepath.Join(root, "node_modules", "pkg", ".gitignore"))
+	src.push(filepath.Join(t.TempDir(), ".gitignore"))
+	src.push(filepath.Join(root, "after.go"))
+	told(t, out, root)
+	if ig.generation() != genBefore {
+		t.Fatalf("ig.generation changed from %d to %d on ignored/unrelated .gitignore", genBefore, ig.generation())
+	}
+	select {
+	case dirs := <-src.dirs:
+		t.Fatalf("unexpected rewatch %v on ignored/unrelated .gitignore", dirs)
+	default:
+	}
+
+	// Lost event with active roots resets *Ignore and rewatches.
+	src.lost()
+	<-src.dirs
+	if ig.generation() <= genBefore {
+		t.Fatalf("ig.generation did not increment on lost event: %d", ig.generation())
+	}
+	b = told(t, out, root)
+	if !b.Lost {
+		t.Fatalf("expected Lost=true batch, got %+v", b)
+	}
+
+	// External Ignore.Reset() wakes Tree.Run and triggers rewatch.
+	ig.Reset()
+	select {
+	case <-src.dirs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("external Ignore.Reset() did not trigger Tree rewatch")
+	}
 }
