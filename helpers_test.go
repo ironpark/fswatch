@@ -33,8 +33,15 @@ func write(t *testing.T, path, data string) {
 // seen on file systems whose times are coarse.
 func touch(t *testing.T, path, data string) {
 	t.Helper()
+	var prev time.Time
+	if fi, err := os.Stat(path); err == nil {
+		prev = fi.ModTime()
+	}
 	write(t, path, data)
 	future := time.Now().Add(time.Duration(len(data)+1) * time.Second)
+	if !prev.IsZero() && !future.After(prev) {
+		future = prev.Add(time.Second)
+	}
 	if err := os.Chtimes(path, future, future); err != nil {
 		t.Fatal(err)
 	}
