@@ -1063,9 +1063,9 @@ func (w *Watcher) openSource() source {
 
 // fallBack gives up on src after err, for polling.
 func (l *runLoop) fallBack(err error) {
+	l.w.logf("%v; looking for changes every %s instead", err, l.w.o.Poll)
 	l.src.close()
 	l.src = nil
-	l.w.logf("%v; looking for changes every %s instead", err, l.w.o.Poll)
 	if l.tick == nil {
 		l.tick = time.NewTicker(l.w.o.Poll)
 	} else {

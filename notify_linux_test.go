@@ -162,9 +162,10 @@ func TestInotifyOverflowRebuild(t *testing.T) {
 	}
 	oldWD := s.dirs[oldDir]
 
-	// Replace oldDir with a fresh directory and create a new subtree without
-	// delivering intermediate inotify events (simulating dropped events).
-	remove(t, oldDir)
+	// Replace oldDir with a fresh directory (keeping the old directory alive
+	// outside root so the filesystem cannot recycle its inode) and create a
+	// new subtree without delivering intermediate inotify events.
+	rename(t, oldDir, filepath.Join(base, "old-moved"))
 	mkdir(t, oldDir)
 	newSub := filepath.Join(root, "added", "deep")
 	mkdir(t, newSub)

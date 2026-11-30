@@ -33,7 +33,7 @@ import (
 type Tree struct {
 	o         TreeOptions
 	newSource func(recursive bool, skip func(dir string) bool) (source, error)
-	onRewatch func() // called after rewatch succeeds; for tests
+	onRewatch func(roots []string) // called after rewatch succeeds; for tests
 
 	mu          sync.Mutex
 	roots       []string
@@ -249,6 +249,12 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 		l.timer.Stop()
 		defer l.timer.Stop()
 	}
+	// Drain any queued change signal from Add/Set calls made before Run
+	// so the loop does not immediately rewatch the same roots twice.
+	select {
+	case <-t.changed:
+	default:
+	}
 	if err := l.rewatch(); err != nil {
 		return err
 	}
@@ -328,7 +334,7 @@ func (l *treeLoop) rewatch() error {
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	}
 	if l.t.onRewatch != nil {
-		l.t.onRewatch()
+		l.t.onRewatch(slices.Clone(l.roots))
 	}
 	return nil
 }

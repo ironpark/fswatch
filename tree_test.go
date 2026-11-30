@@ -77,16 +77,30 @@ func TestTreeTellsOfChangesBelow(t *testing.T) {
 	mkfiles(t, a, map[string]string{"src/deep/x.go": "x", "node_modules/m/i.js": "i"})
 	mkfiles(t, b, map[string]string{"y.go": "y"})
 	tree := NewTree(TreeOptions{Ignore: DefaultIgnore(), Settle: 50 * time.Millisecond})
-	rewatched := make(chan struct{}, 8)
-	tree.onRewatch = func() {
+	rewatched := make(chan []string, 8)
+	tree.onRewatch = func(roots []string) {
 		select {
-		case rewatched <- struct{}{}:
+		case rewatched <- roots:
 		default:
+		}
+	}
+	waitRewatch := func(want ...string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case got := <-rewatched:
+				if slices.Equal(got, want) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("rewatch did not reach %v", want)
+			}
 		}
 	}
 	tree.Add(a)
 	out := runTree(t, tree)
-	<-rewatched
+	waitRewatch(a)
 
 	touch(t, filepath.Join(a, "src", "deep", "x.go"), "changed")
 	got := told(t, out, a)
@@ -102,11 +116,7 @@ func TestTreeTellsOfChangesBelow(t *testing.T) {
 	treeQuiet(t, out)
 
 	tree.Set([]string{b})
-	select {
-	case <-rewatched:
-	case <-time.After(5 * time.Second):
-		t.Fatal("rewatch after Set did not complete")
-	}
+	waitRewatch(b)
 	touch(t, filepath.Join(b, "y.go"), "changed")
 	told(t, out, b)
 	settled(out)
@@ -208,10 +218,11 @@ func TestTreeRelativePath(t *testing.T) {
 }
 
 func TestTreeNegativeSettleLostAndReady(t *testing.T) {
+	work := filepath.FromSlash("/work")
 	src := newFakeSource()
 	tree := NewTree(TreeOptions{Settle: -1})
 	tree.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
-	tree.Add("/work")
+	tree.Add(work)
 
 	out := runTree(t, tree)
 	<-src.dirs
@@ -219,8 +230,8 @@ func TestTreeNegativeSettleLostAndReady(t *testing.T) {
 	src.lost()
 	select {
 	case b := <-out:
-		if !b.Lost || !slices.Equal(b.Dirs, []string{"/work"}) || b.At.IsZero() {
-			t.Fatalf("lost batch = %+v, want Lost=true Dirs=[/work]", b)
+		if !b.Lost || !slices.Equal(b.Dirs, []string{work}) || b.At.IsZero() {
+			t.Fatalf("lost batch = %+v, want Lost=true Dirs=[%s]", b, work)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no batch received")
@@ -293,12 +304,14 @@ func TestTreeRootOfDotAndChild(t *testing.T) {
 }
 
 func TestTreeRewatchPrunesPending(t *testing.T) {
+	a := filepath.FromSlash("/a")
+	b := filepath.FromSlash("/b")
 	src := newFakeSource()
 	tree := NewTree(TreeOptions{Settle: -1})
 	tree.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
-	rewatched := make(chan struct{}, 8)
-	tree.onRewatch = func() { rewatched <- struct{}{} }
-	tree.Add("/a")
+	rewatched := make(chan []string, 8)
+	tree.onRewatch = func(roots []string) { rewatched <- roots }
+	tree.Add(a)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	out := make(chan TreeBatch) // unbuffered so pending stays queued
@@ -318,17 +331,17 @@ func TestTreeRewatchPrunesPending(t *testing.T) {
 	src.lost()
 	// Give treeLoop a moment to settle /a into l.pending, then switch roots to /b.
 	time.Sleep(20 * time.Millisecond)
-	tree.Set([]string{"/b"})
+	tree.Set([]string{b})
 	<-src.dirs
 	<-rewatched
 
 	// /a was pruned (and Lost reset because pending became empty); a normal
 	// event under /b must report only /b with Lost=false.
-	src.push("/b/file.go")
+	src.push(filepath.Join(b, "file.go"))
 	select {
-	case b := <-out:
-		if !slices.Equal(b.Dirs, []string{"/b"}) || b.Lost {
-			t.Fatalf("batch = %+v, want Dirs=[/b] Lost=false", b)
+	case got := <-out:
+		if !slices.Equal(got.Dirs, []string{b}) || got.Lost {
+			t.Fatalf("batch = %+v, want Dirs=[%s] Lost=false", got, b)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no batch received for /b")
