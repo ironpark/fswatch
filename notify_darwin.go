@@ -147,14 +147,30 @@ func fsCallback(_ uintptr, info uintptr, n uintptr, paths, flags, _ unsafe.Point
 	}
 	ps := unsafe.Slice((**byte)(paths), n)
 	fl := unsafe.Slice((*uint32)(flags), n)
+
+	s.rmu.Lock()
+	real := s.real
+	s.rmu.Unlock()
+
+	var matched []string
+	signaled := false
+	s.queue.mu.Lock()
 	for i, p := range ps {
 		if fl[i]&eventRescan != 0 {
-			s.lost()
+			s.queue.all = true
+			signaled = true
 			continue
 		}
-		for _, g := range s.given(cString(p)) {
-			s.push(g)
+		path := cString(p)
+		matched = appendGiven(matched[:0], real, path)
+		for _, g := range matched {
+			s.queue.pushLocked(g)
 		}
+		signaled = true
+	}
+	s.queue.mu.Unlock()
+	if signaled {
+		s.queue.signal()
 	}
 }
 
@@ -205,9 +221,13 @@ func newSource(bool, func(string) bool) (source, error) {
 // given. When no root matches, it returns path unchanged.
 func (s *fsevents) given(path string) []string {
 	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	var out []string
-	for _, r := range s.real {
+	real := s.real
+	s.rmu.Unlock()
+	return appendGiven(nil, real, path)
+}
+
+func appendGiven(out []string, real [][2]string, path string) []string {
+	for _, r := range real {
 		if within(r[0], path) {
 			p := filepath.Join(r[1], path[len(r[0]):])
 			if !slices.Contains(out, p) {
@@ -216,7 +236,7 @@ func (s *fsevents) given(path string) []string {
 		}
 	}
 	if len(out) == 0 {
-		return []string{path}
+		return append(out, path)
 	}
 	return out
 }

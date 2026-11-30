@@ -171,7 +171,7 @@ func (s *rdcw) watchRoots(dirs []string, strict bool) error {
 		opened = append(opened, r)
 	}
 	for r, d := range s.roots {
-		if !slices.Contains(rs, r) {
+		if _, ok := slices.BinarySearch(rs, r); !ok {
 			s.drop(d)
 			delete(s.roots, r)
 		}
@@ -343,9 +343,7 @@ func (s *rdcw) loop() {
 			s.lost()
 			continue
 		}
-		for _, p := range events {
-			s.push(p)
-		}
+		s.pushBatch(events)
 	}
 }
 
@@ -354,6 +352,7 @@ func (s *rdcw) loop() {
 func parseNotify(root string, buf []byte) []string {
 	const headerSize = 12 // NextEntryOffset (4) + Action (4) + FileNameLength (4)
 	var out []string
+	var stackU16 [260]uint16
 	for off := 0; off+headerSize <= len(buf); {
 		next := binary.LittleEndian.Uint32(buf[off:])
 		nameLen := binary.LittleEndian.Uint32(buf[off+8:])
@@ -362,7 +361,13 @@ func parseNotify(root string, buf []byte) []string {
 			break
 		}
 		nameBytes := buf[off+headerSize : off+headerSize+int(nameLen)]
-		u16 := make([]uint16, len(nameBytes)/2)
+		n16 := len(nameBytes) / 2
+		var u16 []uint16
+		if n16 <= len(stackU16) {
+			u16 = stackU16[:n16]
+		} else {
+			u16 = make([]uint16, n16)
+		}
 		for i := range u16 {
 			u16[i] = binary.LittleEndian.Uint16(nameBytes[2*i:])
 		}

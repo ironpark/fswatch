@@ -533,8 +533,15 @@ func (s *inotify) event(wd int32, mask uint32, name string) {
 		s.rebuild()
 		return
 	}
+	var single [1]wdInfo
+	var infos []wdInfo
 	s.mu.Lock()
-	infos := slices.Clone(s.wds[wd])
+	if list := s.wds[wd]; len(list) == 1 {
+		single[0] = list[0]
+		infos = single[:]
+	} else if len(list) > 1 {
+		infos = slices.Clone(list)
+	}
 	if len(infos) > 0 && mask&(syscall.IN_IGNORED|syscall.IN_DELETE_SELF) != 0 {
 		// Gone, and its watch with it.
 		s.forgetWD(wd)
@@ -547,24 +554,39 @@ func (s *inotify) event(wd int32, mask uint32, name string) {
 	if len(infos) == 0 {
 		return
 	}
+	checkDirAppeared := s.recursive && mask&syscall.IN_ISDIR != 0 && mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0 && name != ""
+	var appeared []string
+	if checkDirAppeared && len(infos) > 1 {
+		appeared = make([]string, 0, len(infos))
+	}
+	var singleAppeared string
 	for _, info := range infos {
 		path := info.dir
 		if name != "" {
 			path = filepath.Join(info.dir, name)
 		}
 		s.push(path)
+		if checkDirAppeared {
+			if len(infos) == 1 {
+				singleAppeared = path
+			} else {
+				appeared = append(appeared, path)
+			}
+		}
 	}
 	if !s.closing.Load() {
 		for _, dir := range readd {
 			s.watchAgain(dir)
 		}
 	}
-	for _, info := range infos {
-		path := info.dir
-		if name != "" {
-			path = filepath.Join(info.dir, name)
+	if checkDirAppeared {
+		if len(infos) == 1 {
+			s.dirAppeared(singleAppeared, mask, name)
+		} else {
+			for _, path := range appeared {
+				s.dirAppeared(path, mask, name)
+			}
 		}
-		s.dirAppeared(path, mask, name)
 	}
 }
 

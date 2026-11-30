@@ -57,6 +57,24 @@ func newQueue() queue { return queue{ch: make(chan struct{}, 1)} }
 
 func (q *queue) push(path string) {
 	q.mu.Lock()
+	q.pushLocked(path)
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *queue) pushBatch(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	q.mu.Lock()
+	for _, p := range paths {
+		q.pushLocked(p)
+	}
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *queue) pushLocked(path string) {
 	switch {
 	case len(q.paths) > 0 && q.paths[len(q.paths)-1] == path:
 		// The same file again, as a write in steps reports it.
@@ -65,8 +83,6 @@ func (q *queue) push(path string) {
 	default:
 		q.all = true
 	}
-	q.mu.Unlock()
-	q.signal()
 }
 
 // lost says that events were dropped.
