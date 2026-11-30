@@ -1,6 +1,7 @@
 package fswatch
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,6 +28,14 @@ type source interface {
 	// close releases the source's handles and ends its goroutines before
 	// it returns.
 	close()
+}
+
+// A parentWatcher is a source that distinguishes directories whose
+// entries are watched recursively from root-parent directories watched
+// only for a root appearing or disappearing, never for unrelated sibling
+// subtrees.
+type parentWatcher interface {
+	watchWithParents(dirs, parents []string) error
 }
 
 // queueCap bounds the paths a queue holds between takes; past it the
@@ -96,8 +105,9 @@ func (q *queue) take() ([]string, bool, error) {
 }
 
 // roots returns the fewest directories whose trees hold every one of dirs:
-// dirs without those below another of them. A recursive source watches
-// these.
+// dirs without those below another of them. A directory reached through a
+// symbolic link whose real path lies outside its lexical ancestor's real
+// path is kept, so recursive sources watch the link's target as well.
 func roots(dirs []string) []string {
 	s := make([]string, 0, len(dirs))
 	for _, d := range dirs {
@@ -105,37 +115,149 @@ func roots(dirs []string) []string {
 			s = append(s, filepath.Clean(d))
 		}
 	}
-	slices.SortFunc(s, func(a, b string) int {
-		if a == "." && b != "." {
+	slices.SortFunc(s, comparePath)
+	s = slices.Compact(s)
+
+	type rootEntry struct {
+		path string
+		real string
+	}
+	var out []string
+	var stack []rootEntry
+	cache := make(map[string]string)
+	for _, d := range s {
+		for len(stack) > 0 && !within(stack[len(stack)-1].path, d) {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.real == "" {
+				top.real = resolveRootPath(top.path, cache)
+			}
+			dReal := resolveRootPath(d, cache)
+			if within(top.real, dReal) {
+				continue
+			}
+			out = append(out, d)
+			stack = append(stack, rootEntry{path: d, real: dReal})
+			continue
+		}
+		out = append(out, d)
+		stack = append(stack, rootEntry{path: d})
+	}
+	slices.Sort(out)
+	return out
+}
+
+// comparePath orders paths so every ancestor immediately precedes all of
+// its descendants with no unrelated path in between: relative paths below
+// "." group together with "." first, and the path separator ranks below
+// every other byte so "/a/b/c" precedes "/a/b-c".
+func comparePath(a, b string) int {
+	if a == b {
+		return 0
+	}
+	aRel := within(".", a)
+	bRel := within(".", b)
+	if aRel != bRel {
+		if aRel {
 			return -1
 		}
-		if b == "." && a != "." {
+		return 1
+	}
+	if a == "." {
+		return -1
+	}
+	if b == "." {
+		return 1
+	}
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] == b[i] {
+			continue
+		}
+		if a[i] == filepath.Separator {
+			return -1
+		}
+		if b[i] == filepath.Separator {
 			return 1
 		}
-		return strings.Compare(a, b)
-	})
-	s = slices.Compact(s)
-	var out []string
-	for _, d := range s {
-		// Sorted, an ancestor comes first, though not always last: "/a/b-c"
-		// sorts between "/a/b" and "/a/b/c".
-		if !slices.ContainsFunc(out, func(r string) bool { return within(r, d) }) {
-			out = append(out, d)
+		if a[i] < b[i] {
+			return -1
+		}
+		return 1
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	return 1
+}
+
+// resolveRootPath returns the symlink-resolved absolute path of p,
+// caching resolved parents so deep trees avoid repeated walks from root.
+func resolveRootPath(p string, cache map[string]string) string {
+	if r, ok := cache[p]; ok {
+		return r
+	}
+	abs := p
+	if !filepath.IsAbs(p) {
+		if a, err := filepath.Abs(p); err == nil {
+			abs = a
 		}
 	}
-	return out
+	if r, ok := cache[abs]; ok {
+		cache[p] = r
+		return r
+	}
+	if parent := filepath.Dir(abs); parent != abs {
+		if pr, ok := cache[parent]; ok {
+			if fi, err := os.Lstat(abs); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				r := filepath.Join(pr, filepath.Base(abs))
+				cache[p] = r
+				cache[abs] = r
+				return r
+			}
+		}
+	}
+	r := evalExistingSymlinks(abs)
+	cache[p] = r
+	cache[abs] = r
+	return r
+}
+
+// evalExistingSymlinks resolves symbolic links in path, or in its longest
+// existing ancestor when path itself does not exist yet.
+func evalExistingSymlinks(path string) string {
+	var tail []string
+	for cur := path; ; {
+		if rp, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				rp = filepath.Join(rp, tail[i])
+			}
+			return rp
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // within reports whether path is dir or below it.
 func within(dir, path string) bool {
-	if path == "" {
+	if dir == "" || path == "" {
 		return false
 	}
 	if path == dir {
 		return true
 	}
 	if dir == "." {
-		return !filepath.IsAbs(path) && path != ".." && !strings.HasPrefix(path, ".."+string(filepath.Separator))
+		if filepath.IsAbs(path) || filepath.VolumeName(path) != "" || os.IsPathSeparator(path[0]) {
+			return false
+		}
+		return path != ".." && !strings.HasPrefix(path, ".."+string(filepath.Separator))
 	}
 	if !strings.HasPrefix(path, dir) {
 		return false

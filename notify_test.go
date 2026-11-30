@@ -275,11 +275,40 @@ func TestRoots(t *testing.T) {
 	if !within(sep, p("/a")) || within(p("/a/b"), p("/a/bc")) || !within(p("/a/b"), p("/a/b/c")) {
 		t.Error("within is wrong")
 	}
+	if within("", "") || within("", p("/a")) || within("", "a") || within(p("/a"), "") {
+		t.Error("within with empty dir or path must be false")
+	}
 	if got := roots([]string{"-foo", ".", "sub", ""}); !slices.Equal(got, []string{"."}) {
 		t.Errorf("relative roots = %v, want [.]", got)
 	}
-	if !within(".", ".") || !within(".", "a") || !within(".", p("a/b")) ||
+	if got := roots([]string{"..", p("../a"), ".", "sub", "-foo", p("/abs"), p("/abs/sub")}); !slices.Equal(got, []string{".", "..", p("/abs")}) {
+		t.Errorf("mixed relative/parent/abs roots = %v, want [. .. %s]", got, p("/abs"))
+	}
+	if !within(".", ".") || !within(".", "a") || !within(".", p("a/b")) || !within(".", "..foo") ||
 		within(".", "..") || within(".", p("../a")) || within(".", p("/a")) || within(".", "") {
 		t.Error("within for '.' is wrong")
+	}
+}
+
+func TestRootsPreservesSymlinkOutsideAncestor(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "work")
+	other := filepath.Join(t.TempDir(), "other")
+	normal := filepath.Join(work, "normal")
+	normalDeep := filepath.Join(normal, "deep")
+	otherSub := filepath.Join(other, "sub")
+	mkdir(t, normalDeep)
+	mkdir(t, otherSub)
+
+	link := filepath.Join(work, "link")
+	if err := os.Symlink(other, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	linkSub := filepath.Join(link, "sub")
+
+	got := roots([]string{work, normal, normalDeep, link, linkSub})
+	want := []string{work, link}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("roots = %v, want %v", got, want)
 	}
 }

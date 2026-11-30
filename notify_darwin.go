@@ -152,7 +152,9 @@ func fsCallback(_ uintptr, info uintptr, n uintptr, paths, flags, _ unsafe.Point
 			s.lost()
 			continue
 		}
-		s.push(s.given(cString(p)))
+		for _, g := range s.given(cString(p)) {
+			s.push(g)
+		}
 	}
 }
 
@@ -199,17 +201,24 @@ func newSource(bool, func(string) bool) (source, error) {
 	return s, nil
 }
 
-// given rewrites path, as FSEvents reports it, to be below a root as
-// given.
-func (s *fsevents) given(path string) string {
+// given rewrites path, as FSEvents reports it, to every matching root as
+// given. When no root matches, it returns path unchanged.
+func (s *fsevents) given(path string) []string {
 	s.rmu.Lock()
 	defer s.rmu.Unlock()
+	var out []string
 	for _, r := range s.real {
 		if within(r[0], path) {
-			return filepath.Join(r[1], path[len(r[0]):])
+			p := filepath.Join(r[1], path[len(r[0]):])
+			if !slices.Contains(out, p) {
+				out = append(out, p)
+			}
 		}
 	}
-	return path
+	if len(out) == 0 {
+		return []string{path}
+	}
+	return out
 }
 
 func (s *fsevents) watch(dirs []string) error {
@@ -236,9 +245,8 @@ func (s *fsevents) watch(dirs []string) error {
 				abs = a
 			}
 		}
-		if rp := evalExistingSymlinks(abs); rp != r {
-			real = append(real, [2]string{rp, r})
-		}
+		rp := evalExistingSymlinks(abs)
+		real = append(real, [2]string{rp, r})
 		c := fse.cfString(0, abs, cfStringEncodingUTF8)
 		if c == 0 {
 			return fmt.Errorf("FSEvents: cannot make a string of %s", r)
@@ -249,7 +257,10 @@ func (s *fsevents) watch(dirs []string) error {
 		if d := len(b[0]) - len(a[0]); d != 0 {
 			return d
 		}
-		return strings.Compare(a[0], b[0])
+		if c := strings.Compare(a[0], b[0]); c != 0 {
+			return c
+		}
+		return strings.Compare(a[1], b[1])
 	})
 	s.rmu.Lock()
 	prevReal := s.real
@@ -295,26 +306,6 @@ func stopStream(stream uintptr) {
 	fse.stop(stream)
 	fse.invalidate(stream)
 	fse.release(stream)
-}
-
-// evalExistingSymlinks resolves symbolic links in path, or in its longest
-// existing ancestor when path itself does not exist yet.
-func evalExistingSymlinks(path string) string {
-	var tail []string
-	for cur := path; ; {
-		if rp, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				rp = filepath.Join(rp, tail[i])
-			}
-			return rp
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return path
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
 }
 
 func (s *fsevents) close() {
