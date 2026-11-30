@@ -269,6 +269,8 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 			clear(l.pending)
 			l.at = time.Time{}
 			l.lost = false
+			l.cached = TreeBatch{}
+			l.dirty = false
 		case <-t.changed:
 			err = l.rewatch()
 		case <-src.wake():
@@ -292,6 +294,8 @@ type treeLoop struct {
 	pending   map[string]bool
 	at        time.Time
 	lost      bool
+	cached    TreeBatch
+	dirty     bool
 	ignoreSub uint64
 	timer     *time.Timer
 	settle    <-chan time.Time // the timer's channel while it runs, else nil
@@ -306,11 +310,14 @@ func (l *treeLoop) rewatch() error {
 		for r := range l.pending {
 			if _, ok := slices.BinarySearch(l.roots, r); !ok {
 				delete(l.pending, r)
+				l.dirty = true
 			}
 		}
 		if len(l.pending) == 0 {
 			l.at = time.Time{}
 			l.lost = false
+			l.cached = TreeBatch{}
+			l.dirty = false
 		}
 	}
 	if l.t.newSource == nil {
@@ -346,11 +353,15 @@ func (l *treeLoop) sendable(out chan<- TreeBatch) (chan<- TreeBatch, TreeBatch) 
 	if l.settle != nil || len(l.pending) == 0 {
 		return nil, TreeBatch{}
 	}
-	return out, TreeBatch{
-		Dirs: slices.Sorted(maps.Keys(l.pending)),
-		At:   l.at,
-		Lost: l.lost,
+	if l.dirty || len(l.cached.Dirs) == 0 {
+		l.cached = TreeBatch{
+			Dirs: slices.Sorted(maps.Keys(l.pending)),
+			At:   l.at,
+			Lost: l.lost,
+		}
+		l.dirty = false
 	}
+	return out, l.cached
 }
 
 // woken starts the settle timer, if it does not run: the system reported
@@ -390,6 +401,7 @@ func (l *treeLoop) onSettle() error {
 			for _, r := range l.roots {
 				l.pending[r] = true
 			}
+			l.dirty = true
 		}
 	default:
 		if ig := l.t.ignoreRules(); ig != nil && ig.usesGit() {
@@ -408,22 +420,67 @@ func (l *treeLoop) onSettle() error {
 				if l.at.IsZero() {
 					l.at = now
 				}
-				l.pending[r] = true
+				if !l.pending[r] {
+					l.pending[r] = true
+					l.dirty = true
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// bestRoot returns the most specific directory in roots that contains path.
+// bestRoot returns the most specific directory in sorted, cleaned roots that
+// contains cleaned path.
 func bestRoot(roots []string, path string) string {
-	best := ""
-	for _, r := range roots {
-		if within(r, path) && (best == "" || (r != best && within(best, r))) {
-			best = r
+	n := len(roots)
+	if n == 0 || path == "" {
+		return ""
+	}
+	if n <= 4 {
+		best := ""
+		for _, r := range roots {
+			if within(r, path) && (best == "" || (r != best && within(best, r))) {
+				best = r
+			}
+		}
+		return best
+	}
+	if _, ok := slices.BinarySearch(roots, path); ok {
+		return path
+	}
+	volLen := len(filepath.VolumeName(path))
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] != filepath.Separator {
+			continue
+		}
+		if i == 0 {
+			if cand := path[:1]; within(cand, path) {
+				if _, ok := slices.BinarySearch(roots, cand); ok {
+					return cand
+				}
+			}
+			break
+		}
+		if volLen > 0 && i == volLen {
+			if cand := path[:i+1]; within(cand, path) {
+				if _, ok := slices.BinarySearch(roots, cand); ok {
+					return cand
+				}
+			}
+		}
+		if cand := path[:i]; within(cand, path) {
+			if _, ok := slices.BinarySearch(roots, cand); ok {
+				return cand
+			}
 		}
 	}
-	return best
+	if within(".", path) {
+		if _, ok := slices.BinarySearch(roots, "."); ok {
+			return "."
+		}
+	}
+	return ""
 }
 
 // gitIgnoreAffects reports whether path is a git ignore rules file within
@@ -462,21 +519,39 @@ func (t *Tree) rootOf(roots []string, path string) (string, bool) {
 	if best == "" {
 		return "", false
 	}
-	if path == best {
+	if path == best || t.o.Ignore == nil {
+		return best, true
+	}
+	if ig := t.ignoreRules(); ig != nil && !ig.usesGit() {
+		if ig.matchNoGitBelow(best, path) {
+			return "", false
+		}
 		return best, true
 	}
 	// Each directory between the root and the path, as a recursive
 	// Watcher would not have gone into an ignored one.
-	rel, err := filepath.Rel(best, path)
-	if err != nil {
-		return "", false
+	var i int
+	switch {
+	case best == ".":
+		i = 0
+	case strings.HasSuffix(best, string(filepath.Separator)):
+		i = len(best)
+	default:
+		i = len(best) + 1
 	}
-	p := best
-	for el := range strings.SplitSeq(rel, string(filepath.Separator)) {
-		p = filepath.Join(p, el)
-		if t.ignoredBelow(best, p, p != path || isDir(p)) {
+	for i < len(path) {
+		sep := strings.IndexByte(path[i:], filepath.Separator)
+		if sep < 0 {
+			if t.ignoredBelow(best, path, isDir(path)) {
+				return "", false
+			}
+			break
+		}
+		end := i + sep
+		if t.ignoredBelow(best, path[:end], true) {
 			return "", false
 		}
+		i = end + 1
 	}
 	return best, true
 }
