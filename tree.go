@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,6 +33,7 @@ import (
 type Tree struct {
 	o         TreeOptions
 	newSource func(recursive bool, skip func(dir string) bool) (source, error)
+	onRewatch func() // called after rewatch succeeds; for tests
 
 	mu          sync.Mutex
 	roots       []string
@@ -99,10 +101,9 @@ func NewTree(opts TreeOptions) *Tree {
 		opts.MaxDirs = DefaultTreeMaxDirs
 	}
 	return &Tree{
-		o:         opts,
-		newSource: newSource,
-		ready:     make(chan struct{}),
-		changed:   make(chan struct{}, 1),
+		o:       opts,
+		ready:   make(chan struct{}),
+		changed: make(chan struct{}, 1),
 	}
 }
 
@@ -230,7 +231,11 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 		ignoreSub = subID
 		defer unsub()
 	}
-	src, err := t.newSource(true, func(dir string) bool { return t.ignored(dir, true) })
+	open := t.newSource
+	if open == nil {
+		open = newSource
+	}
+	src, err := open(true, func(dir string) bool { return t.ignored(dir, true) })
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	}
@@ -289,6 +294,28 @@ func (l *treeLoop) rewatch() error {
 	l.t.mu.Lock()
 	l.roots = l.t.roots
 	l.t.mu.Unlock()
+	if len(l.pending) > 0 {
+		for r := range l.pending {
+			if _, ok := slices.BinarySearch(l.roots, r); !ok {
+				delete(l.pending, r)
+			}
+		}
+		if len(l.pending) == 0 {
+			l.at = time.Time{}
+			l.lost = false
+		}
+	}
+	if l.t.newSource == nil {
+		for _, r := range l.roots {
+			fi, err := os.Stat(r)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrUnwatched, err)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("%w: %s is not a directory", ErrUnwatched, r)
+			}
+		}
+	}
 	var err error
 	if ts, ok := l.src.(treeSource); ok {
 		err = ts.watchTrees(l.roots, l.t.o.MaxDirs)
@@ -297,6 +324,9 @@ func (l *treeLoop) rewatch() error {
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
+	}
+	if l.t.onRewatch != nil {
+		l.t.onRewatch()
 	}
 	return nil
 }
@@ -338,17 +368,25 @@ func (l *treeLoop) onSettle() error {
 	case err != nil:
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	case all:
-		l.lost = true
-		if l.at.IsZero() && len(l.roots) > 0 {
-			l.at = now
+		if ig := l.t.ignoreRules(); ig != nil && ig.usesGit() {
+			ig.resetFrom(l.ignoreSub)
+			if err := l.rewatch(); err != nil {
+				return err
+			}
 		}
-		for _, r := range l.roots {
-			l.pending[r] = true
+		if len(l.roots) > 0 {
+			l.lost = true
+			if l.at.IsZero() {
+				l.at = now
+			}
+			for _, r := range l.roots {
+				l.pending[r] = true
+			}
 		}
 	default:
 		if ig := l.t.ignoreRules(); ig != nil && ig.usesGit() {
 			for _, p := range paths {
-				if isGitIgnoreFile(p) {
+				if l.t.gitIgnoreAffects(ig, l.roots, p) {
 					ig.resetFrom(l.ignoreSub)
 					if err := l.rewatch(); err != nil {
 						return err
@@ -369,6 +407,52 @@ func (l *treeLoop) onSettle() error {
 	return nil
 }
 
+// bestRoot returns the most specific directory in roots that contains path.
+func bestRoot(roots []string, path string) string {
+	best := ""
+	for _, r := range roots {
+		if within(r, path) && (best == "" || (r != best && within(best, r))) {
+			best = r
+		}
+	}
+	return best
+}
+
+// gitIgnoreAffects reports whether path is a git ignore rules file within
+// roots that is not excluded by ig's fixed rules (Patterns or Dirs).
+func (t *Tree) gitIgnoreAffects(ig *Ignore, roots []string, path string) bool {
+	if path == "" || !isGitIgnoreFile(path) {
+		return false
+	}
+	path = filepath.Clean(path)
+	best := bestRoot(roots, path)
+	if best == "" {
+		return false
+	}
+	target := path
+	if filepath.Base(target) != ".gitignore" {
+		// .git/info/exclude: check the directory containing .git, since
+		// ".git" itself is typically in fixed Patterns.
+		target = filepath.Dir(filepath.Dir(filepath.Dir(target)))
+	}
+	if target == best {
+		return true
+	}
+	rel, err := filepath.Rel(best, target)
+	if err != nil {
+		return false
+	}
+	if matchAny(ig.o.Patterns, rel) {
+		return false
+	}
+	for _, d := range ig.o.Dirs {
+		if within(d, target) && !within(d, best) {
+			return false
+		}
+	}
+	return true
+}
+
 // rootOf is the directory of roots path is below, unless it is ignored,
 // or below one ignored, or below none.
 func (t *Tree) rootOf(roots []string, path string) (string, bool) {
@@ -376,12 +460,7 @@ func (t *Tree) rootOf(roots []string, path string) (string, bool) {
 		return "", false
 	}
 	path = filepath.Clean(path)
-	best := ""
-	for _, r := range roots {
-		if within(r, path) && len(r) > len(best) {
-			best = r
-		}
-	}
+	best := bestRoot(roots, path)
 	if best == "" {
 		return "", false
 	}
