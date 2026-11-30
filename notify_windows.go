@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -26,6 +27,14 @@ const rdcwMask = syscall.FILE_NOTIFY_CHANGE_FILE_NAME | syscall.FILE_NOTIFY_CHAN
 // network share takes.
 const rdcwBufSize = 64 << 10
 
+// errorDirectory is Windows ERROR_DIRECTORY (267): "The directory name is invalid."
+const errorDirectory syscall.Errno = 267
+
+var (
+	_ source     = (*rdcw)(nil)
+	_ treeSource = (*rdcw)(nil)
+)
+
 // rdcwDir is one root being read. The kernel writes into buf and ov while
 // a read is pending, so a dir stays referenced, in rdcw.dirs, until its
 // read completes, cancelled or not.
@@ -42,11 +51,14 @@ type rdcw struct {
 	queue
 	port syscall.Handle
 
-	mu      sync.Mutex
-	dirs    map[*syscall.Overlapped]*rdcwDir
-	roots   map[string]*rdcwDir
-	closing bool
-	done    chan struct{}
+	mu         sync.Mutex
+	dirs       map[*syscall.Overlapped]*rdcwDir
+	roots      map[string]*rdcwDir
+	isTree     bool
+	closing    bool
+	closedOnce sync.Once
+	closed     chan struct{} // closed once all reads completed or the close grace period elapsed
+	done       chan struct{} // closed when loop exits and port is closed
 }
 
 // The completion port's functions, which package syscall declares with
@@ -83,51 +95,80 @@ func postQueuedCompletionStatus(port syscall.Handle, n uint32, key uintptr, ov *
 	return nil
 }
 
-// leaked keeps the dirs whose reads never completed after close alive,
-// since the kernel may still write to them.
-var leaked struct {
-	sync.Mutex
-	dirs []*rdcwDir
-}
-
 func newSource(bool, func(string) bool) (source, error) {
 	port, err := createIoCompletionPort(syscall.InvalidHandle, 0, 0, 1)
 	if err != nil {
 		return nil, fmt.Errorf("CreateIoCompletionPort: %w", err)
 	}
 	s := &rdcw{
-		queue: newQueue(),
-		port:  port,
-		dirs:  map[*syscall.Overlapped]*rdcwDir{},
-		roots: map[string]*rdcwDir{},
-		done:  make(chan struct{}),
+		queue:  newQueue(),
+		port:   port,
+		dirs:   map[*syscall.Overlapped]*rdcwDir{},
+		roots:  map[string]*rdcwDir{},
+		closed: make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 	go s.loop()
 	return s, nil
 }
 
 func (s *rdcw) watch(dirs []string) error {
+	return s.watchRoots(dirs, false)
+}
+
+// watchTrees validates that every explicit root exists and is a directory
+// before watching them, so a Tree reports ErrUnwatched instead of
+// silently succeeding on missing or non-directory roots.
+func (s *rdcw) watchTrees(dirs []string, _ int) error {
+	for _, r := range dirs {
+		if r == "" {
+			continue
+		}
+		fi, err := os.Stat(r)
+		if err != nil {
+			return fmt.Errorf("watching %s: %w", r, err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("watching %s: %w", r, errorDirectory)
+		}
+	}
+	return s.watchRoots(dirs, true)
+}
+
+func (s *rdcw) watchRoots(dirs []string, strict bool) error {
 	rs := roots(dirs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing {
+		if strict {
+			return os.ErrClosed
+		}
 		return nil
+	}
+	if strict {
+		s.isTree = true
 	}
 	// Open new roots before dropping old ones so events during a root
 	// transition (such as narrowing from a parent directory to a child
 	// directory) are not missed between cancelling and re-issuing reads.
+	var opened []string
 	for _, r := range rs {
 		if _, ok := s.roots[r]; ok {
 			continue
 		}
 		d, err := s.open(r)
 		if err != nil {
-			if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND) {
+			if !strict && (errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND)) {
 				continue
+			}
+			for _, o := range opened {
+				s.drop(s.roots[o])
+				delete(s.roots, o)
 			}
 			return err
 		}
 		s.roots[r] = d
+		opened = append(opened, r)
 	}
 	for r, d := range s.roots {
 		if !slices.Contains(rs, r) {
@@ -187,26 +228,68 @@ func (s *rdcw) drop(d *rdcwDir) {
 	delete(s.dirs, &d.ov)
 }
 
+func (s *rdcw) signalClosed() {
+	s.closedOnce.Do(func() { close(s.closed) })
+}
+
 func (s *rdcw) loop() {
-	defer close(s.done)
+	defer func() {
+		s.mu.Lock()
+		for _, d := range s.dirs {
+			if d.pending {
+				syscall.CancelIoEx(d.h, &d.ov)
+			}
+			syscall.CloseHandle(d.h)
+		}
+		clear(s.dirs)
+		s.roots = nil
+		s.closing = true
+		s.mu.Unlock()
+		syscall.CloseHandle(s.port)
+		s.signalClosed()
+		close(s.done)
+	}()
 	wait := uint32(syscall.INFINITE)
+	timedOut := false
 	for {
 		var n uint32
 		var key uintptr
 		var ov *syscall.Overlapped
 		err := getQueuedCompletionStatus(s.port, &n, &key, &ov, wait)
 		s.mu.Lock()
-		if s.closing {
-			// Finish once every read has completed, or after a second
-			// without one; close keeps what is left alive.
+		if s.closing && !timedOut {
 			wait = 1000
 		}
 		if ov == nil {
-			done := err != nil || s.closing && len(s.dirs) == 0
-			s.mu.Unlock()
-			if done {
-				return // the port is broken, timed out closing, or all is closed
+			if s.closing {
+				if len(s.dirs) == 0 {
+					s.mu.Unlock()
+					return
+				}
+				if errors.Is(err, syscall.Errno(syscall.WAIT_TIMEOUT)) {
+					// Let close() return while we keep draining completions
+					// in the background so handles and 64 KiB buffers are
+					// closed and freed as soon as the kernel finishes.
+					timedOut = true
+					wait = syscall.INFINITE
+					s.mu.Unlock()
+					s.signalClosed()
+					continue
+				}
+				if err != nil {
+					s.mu.Unlock()
+					return
+				}
+				s.mu.Unlock()
+				continue
 			}
+			if err != nil {
+				s.closing = true
+				s.mu.Unlock()
+				s.fail(fmt.Errorf("GetQueuedCompletionStatus: %w", err))
+				return
+			}
+			s.mu.Unlock()
 			continue
 		}
 		d := s.dirs[ov]
@@ -234,15 +317,28 @@ func (s *rdcw) loop() {
 		default:
 			events = parseNotify(d.path, d.buf[:n])
 		}
-		if rerr := s.read(d); rerr != nil {
-			// The root is gone or unreadable: stop watching it; the scan
-			// and the safety net see what became of it.
+		var rerr error
+		var failedPath string
+		var isTree bool
+		if rerr = s.read(d); rerr != nil {
+			// Re-arming failed: close the handle and drop the root.
 			syscall.CloseHandle(d.h)
 			delete(s.dirs, ov)
 			delete(s.roots, d.path)
-			err = rerr
+			failedPath = d.path
+			isTree = s.isTree
 		}
 		s.mu.Unlock()
+		if rerr != nil {
+			if !isTree {
+				if _, serr := os.Stat(failedPath); errors.Is(serr, os.ErrNotExist) {
+					s.lost()
+					continue
+				}
+			}
+			s.fail(fmt.Errorf("watching %s: %w", failedPath, rerr))
+			continue
+		}
 		if err != nil || n == 0 {
 			s.lost()
 			continue
@@ -286,24 +382,17 @@ func (s *rdcw) close() {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
+		<-s.closed
 		return
 	}
 	s.closing = true
-	for _, d := range s.roots {
-		s.drop(d)
+	for _, d := range s.dirs {
+		if !d.dropped {
+			s.drop(d)
+		}
 	}
 	s.roots = nil
-	s.mu.Unlock()
 	postQueuedCompletionStatus(s.port, 0, 0, nil)
-	<-s.done
-	syscall.CloseHandle(s.port)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.dirs) > 0 {
-		leaked.Lock()
-		for _, d := range s.dirs {
-			leaked.dirs = append(leaked.dirs, d)
-		}
-		leaked.Unlock()
-	}
+	s.mu.Unlock()
+	<-s.closed
 }
