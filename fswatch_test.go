@@ -1995,3 +1995,24 @@ func TestWatcherParentWatcherSeparation(t *testing.T) {
 			got.entryDirs, got.parentDirs, wantEntries, wantParents)
 	}
 }
+
+// A file created in a freshly added directory within the same coarse
+// filesystem mtime tick is still discovered by polling once racyDirWindow passes.
+func TestPollingSameTickDirCreate(t *testing.T) {
+	dir := t.TempDir()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(Options{NoNotify: true, Poll: 25 * time.Millisecond, Steady: -1})
+	w.Add(dir)
+	out := start(t, w)
+
+	x := filepath.Join(dir, "x")
+	write(t, x, "hello")
+	// Simulate coarse filesystem mtime tick: directory mtime did not advance.
+	if err := os.Chtimes(dir, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, out, "same-tick file creation in polling mode", ev(Create, x))
+}

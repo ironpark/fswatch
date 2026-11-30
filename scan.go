@@ -114,6 +114,12 @@ func (w *Watcher) scanDir(root, dir string) dirListing {
 	return dirListing{entries: out}
 }
 
+// racyDirWindow is how recent a directory's mtime must be when listed to
+// schedule one follow-up re-list on a later poll/rescan tick, catching
+// entries created within the same coarse filesystem timestamp tick (such as
+// Windows' ~15.6ms timer granularity).
+const racyDirWindow = 50 * time.Millisecond
+
 // applyDirListing records the outcome of scanDir(dir). On a non-ENOENT
 // ReadDir error (such as transient EACCES), any existing w.entries[dir] is
 // preserved so watched children are not falsely reported as removed.
@@ -136,6 +142,34 @@ func (w *Watcher) applyDirListing(dir string, res dirListing) {
 		w.shape++
 	}
 	w.entries[dir] = res.entries
+	if fe, ok := w.files[dir]; ok && fe.st.dir {
+		now := time.Now()
+		if age := now.Sub(fe.st.mod); age > -racyDirWindow && age < racyDirWindow {
+			w.racyDirs[dir] = now.Add(racyDirWindow)
+		}
+	}
+}
+
+// takeRacyDirs pops directories whose racyDirWindow has elapsed so a
+// periodic poll/rescan re-lists them once more.
+func (w *Watcher) takeRacyDirs() map[string]bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.racyDirs) == 0 {
+		return nil
+	}
+	now := time.Now()
+	var due map[string]bool
+	for dir, after := range w.racyDirs {
+		if !now.Before(after) {
+			if due == nil {
+				due = map[string]bool{}
+			}
+			due[dir] = true
+			delete(w.racyDirs, dir)
+		}
+	}
+	return due
 }
 
 // addFileLocked registers a path in w.files with a fresh generation. w.mu is held.
@@ -211,6 +245,7 @@ func (w *Watcher) finishReconcileLocked() (added []seenStamp, dropped map[string
 		if !reach[d] {
 			delete(w.entries, d)
 			delete(w.readErrs, d)
+			delete(w.racyDirs, d)
 			w.shape++
 		}
 	}
@@ -292,6 +327,7 @@ func (w *Watcher) compact() {
 	w.entries = remake(w.entries)
 	w.sums = remake(w.sums)
 	w.readErrs = remake(w.readErrs)
+	w.racyDirs = remake(w.racyDirs)
 	w.peak = n
 }
 

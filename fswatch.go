@@ -304,13 +304,14 @@ type Watcher struct {
 	// recursive watch lists in turn.
 	entries     map[string]map[string]bool
 	sums        map[string]fileSum
-	outbox      *Batch            // undelivered changes, preserved across Run exits and canceled Sync
-	readErrs    map[string]string // last ReadDir error logged per dir, to avoid spam
-	pendingLogs []string          // log lines queued under w.mu, flushed after Unlock
-	ignoreGen   uint64            // last observed generation of *Ignore
-	ignoreSub   uint64            // active onReset subscription ID during Run
-	shape       int               // counts changes to roots and entries' keys
-	peak        int               // the most paths files held since its maps were made
+	outbox      *Batch               // undelivered changes, preserved across Run exits and canceled Sync
+	readErrs    map[string]string    // last ReadDir error logged per dir, to avoid spam
+	racyDirs    map[string]time.Time // recently modified dirs to re-list once past coarse mtime tick
+	pendingLogs []string             // log lines queued under w.mu, flushed after Unlock
+	ignoreGen   uint64               // last observed generation of *Ignore
+	ignoreSub   uint64               // active onReset subscription ID during Run
+	shape       int                  // counts changes to roots and entries' keys
+	peak        int                  // the most paths files held since its maps were made
 	// scanned is check's slice of the paths and stamps it stats, kept
 	// for the next check; only the one goroutine checking uses it.
 	scanned []seenStamp
@@ -340,6 +341,7 @@ func New(opts Options) *Watcher {
 		entries:   map[string]map[string]bool{},
 		sums:      map[string]fileSum{},
 		readErrs:  map[string]string{},
+		racyDirs:  map[string]time.Time{},
 	}
 	if ig := w.ignoreRules(); ig != nil {
 		w.ignoreGen = ig.generation()
@@ -804,7 +806,7 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 		case <-l.settle:
 			l.onSettle()
 		case <-l.tickC():
-			l.check(false, nil)
+			l.check(false, w.takeRacyDirs())
 		case <-w.rescans:
 			l.onRescan()
 		case <-w.changed:
