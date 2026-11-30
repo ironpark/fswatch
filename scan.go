@@ -2,6 +2,7 @@ package fswatch
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -9,13 +10,29 @@ import (
 	"time"
 )
 
+var errNotRegular = errors.New("fswatch: not a regular file")
+
 // stamp is what a scan compares: a path that differs in any of these has
 // changed.
 type stamp struct {
-	mod   time.Time
-	size  int64
-	exist bool
-	dir   bool
+	mod     time.Time
+	size    int64
+	exist   bool
+	dir     bool
+	regular bool
+}
+
+// fileEntry is a watched path's last observed stamp and registration
+// generation. gen changes whenever a path is removed and re-added, so an
+// in-flight scan or fingerprint cannot overwrite a newer registration.
+type fileEntry struct {
+	st  stamp
+	gen uint64
+}
+
+type pathGen struct {
+	path string
+	gen  uint64
 }
 
 func stat(path string) stamp {
@@ -23,10 +40,11 @@ func stat(path string) stamp {
 	if err != nil {
 		return stamp{}
 	}
-	s := stamp{mod: fi.ModTime(), exist: true, dir: fi.IsDir()}
+	reg := fi.Mode()&fs.ModeType == 0
+	s := stamp{mod: fi.ModTime(), exist: true, dir: fi.IsDir(), regular: reg}
 	// A directory's size is noise on some file systems; its modification
 	// time is what an entry being added or removed changes.
-	if fi.Mode()&fs.ModeType == 0 {
+	if reg {
 		s.size = fi.Size()
 	}
 	return s
@@ -42,40 +60,74 @@ func isDir(path string) bool {
 type delta struct {
 	path     string
 	old, new stamp
+	gen      uint64
 }
 
-// readDir returns dir's entries that are watched: those not ignored, and
-// those given. w.mu is held.
-func (w *Watcher) readDir(dir string) map[string]bool {
-	des, err := os.ReadDir(dir) // what was read before an error, if any
-	if err != nil && !os.IsNotExist(err) {
-		msg := err.Error()
-		if w.readErrs[dir] != msg {
-			w.readErrs[dir] = msg
-			w.queueLogf("reading %s: %v", dir, err)
+// dirListing is the outcome of reading and filtering a directory outside w.mu.
+type dirListing struct {
+	entries map[string]bool
+	err     error
+}
+
+// scanDir reads dir's entries and filters out ignored paths. w.mu must NOT
+// be held so Ignore callbacks (which may call Watcher.Len) never deadlock
+// and slow disk or git calls do not stall other operations.
+func (w *Watcher) scanDir(dir string) dirListing {
+	des, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return dirListing{entries: map[string]bool{}}
 		}
-	} else {
-		delete(w.readErrs, dir)
+		return dirListing{err: err}
 	}
 	out := make(map[string]bool, len(des))
 	for _, de := range des {
 		p := filepath.Join(dir, de.Name())
 		d := de.IsDir()
-		if !w.roots[p] && w.ignored(p, d) {
+		if w.ignored(p, d) {
 			continue
 		}
 		out[p] = d
 	}
-	return out
+	return dirListing{entries: out}
 }
 
-// reconcile brings the paths watched in line with the roots and the
-// entries of the directories among them: a directory newly to be listed
-// is read, and its entries stamped as they are now; what nothing leads to
-// any more is dropped. It returns the paths that came, and those that
-// went with their last stamps. w.mu is held.
-func (w *Watcher) reconcile() (added []string, dropped map[string]stamp) {
+// applyDirListing records the outcome of scanDir(dir). On a non-ENOENT
+// ReadDir error (such as transient EACCES), any existing w.entries[dir] is
+// preserved so watched children are not falsely reported as removed.
+// w.mu is held.
+func (w *Watcher) applyDirListing(dir string, res dirListing) {
+	if res.err != nil {
+		msg := res.err.Error()
+		if w.readErrs[dir] != msg {
+			w.readErrs[dir] = msg
+			w.queueLogf("reading %s: %v", dir, res.err)
+		}
+		if _, existed := w.entries[dir]; !existed {
+			w.entries[dir] = map[string]bool{}
+			w.shape++
+		}
+		return
+	}
+	delete(w.readErrs, dir)
+	if _, existed := w.entries[dir]; !existed {
+		w.shape++
+	}
+	w.entries[dir] = res.entries
+}
+
+// addFileLocked registers a path in w.files with a fresh generation. w.mu is held.
+func (w *Watcher) addFileLocked(p string, st stamp) uint64 {
+	w.genSeq++
+	w.files[p] = fileEntry{st: st, gen: w.genSeq}
+	return w.genSeq
+}
+
+// missingDirsLocked returns reachable directories that are not yet in
+// w.entries. w.mu is held.
+func (w *Watcher) missingDirsLocked() []string {
 	reach := make(map[string]bool, len(w.entries))
+	var missing []string
 	var visit func(dir string)
 	visit = func(dir string) {
 		if reach[dir] {
@@ -84,14 +136,43 @@ func (w *Watcher) reconcile() (added []string, dropped map[string]stamp) {
 		reach[dir] = true
 		ents, ok := w.entries[dir]
 		if !ok {
-			ents = w.readDir(dir)
-			w.entries[dir] = ents
-			w.shape++
+			missing = append(missing, dir)
+			return
+		}
+		if !w.o.Recursive {
+			return
 		}
 		for e, sub := range ents {
+			if sub {
+				visit(e)
+			}
+		}
+	}
+	for r := range w.roots {
+		if w.files[r].st.dir {
+			visit(r)
+		}
+	}
+	return missing
+}
+
+// finishReconcileLocked stamps newly discovered entries, prunes unreachable
+// directories and files, and compacts maps. Every reachable directory must
+// already be present in w.entries. w.mu is held.
+func (w *Watcher) finishReconcileLocked() (added []seenStamp, dropped map[string]stamp) {
+	reach := make(map[string]bool, len(w.entries))
+	var visit func(dir string)
+	visit = func(dir string) {
+		if reach[dir] {
+			return
+		}
+		reach[dir] = true
+		ents := w.entries[dir]
+		for e, sub := range ents {
 			if _, ok := w.files[e]; !ok {
-				w.files[e] = stat(e)
-				added = append(added, e)
+				st := stat(e)
+				gen := w.addFileLocked(e, st)
+				added = append(added, seenStamp{path: e, st: st, gen: gen})
 			}
 			if w.o.Recursive && sub {
 				visit(e)
@@ -99,7 +180,7 @@ func (w *Watcher) reconcile() (added []string, dropped map[string]stamp) {
 		}
 	}
 	for r := range w.roots {
-		if w.files[r].dir {
+		if w.files[r].st.dir {
 			visit(r)
 		}
 	}
@@ -110,7 +191,7 @@ func (w *Watcher) reconcile() (added []string, dropped map[string]stamp) {
 			w.shape++
 		}
 	}
-	for p, st := range w.files {
+	for p, fe := range w.files {
 		if w.roots[p] {
 			continue
 		}
@@ -122,7 +203,7 @@ func (w *Watcher) reconcile() (added []string, dropped map[string]stamp) {
 		if dropped == nil {
 			dropped = map[string]stamp{}
 		}
-		dropped[p] = st
+		dropped[p] = fe.st
 		delete(w.files, p)
 		delete(w.sums, p)
 	}
@@ -130,10 +211,43 @@ func (w *Watcher) reconcile() (added []string, dropped map[string]stamp) {
 	return added, dropped
 }
 
-// seenStamp is a path and its stamp, as a scan saw it.
+// reconcile brings the paths watched in line with the roots and the
+// entries of the directories among them: a directory newly to be listed
+// is read outside w.mu, and its entries stamped as they are now; what
+// nothing leads to any more is dropped. It returns the paths that came,
+// and those that went with their last stamps. w.reconcileMu is held;
+// w.mu must NOT be held.
+func (w *Watcher) reconcile() (added []seenStamp, dropped map[string]stamp) {
+	for {
+		w.mu.Lock()
+		missing := w.missingDirsLocked()
+		if len(missing) == 0 {
+			added, dropped = w.finishReconcileLocked()
+			w.mu.Unlock()
+			return added, dropped
+		}
+		w.mu.Unlock()
+
+		listings := make([]dirListing, len(missing))
+		for i, d := range missing {
+			listings[i] = w.scanDir(d)
+		}
+
+		w.mu.Lock()
+		for i, d := range missing {
+			if _, ok := w.entries[d]; !ok {
+				w.applyDirListing(d, listings[i])
+			}
+		}
+		w.mu.Unlock()
+	}
+}
+
+// seenStamp is a path, its stamp, and its registration generation as a scan saw it.
 type seenStamp struct {
 	path string
 	st   stamp
+	gen  uint64
 }
 
 // compactBelow is the fewest paths a watcher must once have held before
@@ -150,6 +264,7 @@ func (w *Watcher) compact() {
 	if w.peak < compactBelow || n > w.peak/4 {
 		return
 	}
+	w.roots = remake(w.roots)
 	w.files = remake(w.files)
 	w.entries = remake(w.entries)
 	w.sums = remake(w.sums)
@@ -168,17 +283,20 @@ func remake[K comparable, V any](m map[K]V) map[K]V {
 // again; relist names those to list again besides the ones whose stamps
 // changed.
 func (w *Watcher) check(full bool, relist map[string]bool) Batch {
-	b, _ := w.checkCtx(context.Background(), full, relist)
+	b, _, _ := w.checkCtx(context.Background(), full, relist)
 	return b
 }
 
-// checkCtx is check, aborting before any state is updated if ctx is done.
-func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]bool) (Batch, error) {
+// checkCtx is check, aborting before any state is updated if ctx is done
+// during statting, and stopping steady waits promptly if ctx is done later.
+// When canceled during steady, any already-absorbed batch is still returned
+// alongside ctx.Err() so callers can retain it in w.outbox.
+func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]bool) (Batch, int, error) {
 	if err := ctx.Err(); err != nil {
-		return Batch{}, err
+		return Batch{}, 0, err
 	}
 	at := time.Now()
-	seen, onFull := w.snapshot()
+	seen, snapShape, onFull := w.snapshot()
 	if full && onFull != nil {
 		onFull()
 	}
@@ -191,9 +309,10 @@ func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]boo
 	}()
 	changed, err := w.changes(ctx, seen)
 	if err != nil {
-		return Batch{}, err
+		return Batch{}, 0, err
 	}
 
+	w.reconcileMu.Lock()
 	w.mu.Lock()
 	if ig := w.ignoreRules(); ig != nil {
 		if g := ig.generation(); g != w.ignoreGen {
@@ -201,31 +320,40 @@ func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]boo
 			full = true
 		}
 	}
-	ds := w.absorb(changed, full, relist)
+	ds, toRelist, reshape := w.absorbLocked(changed, full, relist)
 	subID := w.ignoreSub
 	w.mu.Unlock()
+	if reshape || len(toRelist) > 0 {
+		ds = w.relistDirs(toRelist, ds)
+	}
+	w.reconcileMu.Unlock()
 	w.flushLogs()
 
 	if ig := w.ignoreRules(); ig != nil && ig.usesGit() && hasGitIgnoreChange(ds) {
 		ig.resetFrom(subID)
+		w.reconcileMu.Lock()
 		w.mu.Lock()
 		w.ignoreGen = ig.generation()
 		allDirs := make(map[string]bool, len(w.entries))
 		for d := range w.entries {
 			allDirs[d] = true
 		}
+		w.mu.Unlock()
 		if len(allDirs) > 0 {
 			ds = w.relistDirs(allDirs, ds)
 		}
-		w.mu.Unlock()
+		w.reconcileMu.Unlock()
 		w.flushLogs()
 	}
 
-	b := Batch{Changes: w.judge(ds), At: at}
+	b := Batch{Changes: w.judgeCtx(ctx, ds), At: at}
 	if len(b.Changes) > 0 {
 		w.tracef("scan: %d changed (%s)", len(b.Changes), short(b.Paths()))
 	}
-	return b, nil
+	if err := ctx.Err(); err != nil {
+		return b, snapShape, err
+	}
+	return b, snapShape, nil
 }
 
 func hasGitIgnoreChange(ds []delta) bool {
@@ -240,20 +368,21 @@ func hasGitIgnoreChange(ds []delta) bool {
 // snapshot takes the paths and stamps of the last scan into a slice
 // kept from scan to scan: a watch of a large tree stats every path each
 // scan, and a map or a slice made afresh for each was garbage of
-// hundreds of megabytes every few seconds. It also takes onFull, and
-// returns with w.mu unlocked.
-func (w *Watcher) snapshot() (seen []seenStamp, onFull func()) {
+// hundreds of megabytes every few seconds. It also takes w.shape and
+// onFull, and returns with w.mu unlocked.
+func (w *Watcher) snapshot() (seen []seenStamp, shape int, onFull func()) {
 	w.mu.Lock()
 	seen = w.scanned[:0]
 	if cap(seen) > 2*len(w.files)+64 {
 		seen = nil // the set shrank: let the larger go
 	}
-	for p, st := range w.files {
-		seen = append(seen, seenStamp{p, st})
+	for p, fe := range w.files {
+		seen = append(seen, seenStamp{path: p, st: fe.st, gen: fe.gen})
 	}
+	shape = w.shape
 	onFull = w.onFull
 	w.mu.Unlock()
-	return seen, onFull
+	return seen, shape, onFull
 }
 
 // changes stats the paths of the last scan and keeps those whose stamp
@@ -267,62 +396,88 @@ func (w *Watcher) changes(ctx context.Context, seen []seenStamp) ([]seenStamp, e
 			}
 		}
 		if s := stat(e.path); s != e.st {
-			changed = append(changed, seenStamp{e.path, s})
+			changed = append(changed, seenStamp{path: e.path, st: s, gen: e.gen})
 		}
 	}
 	return changed, nil
 }
 
-// absorb folds what the stat found into the set, while w.mu is held:
+// absorbLocked folds what the stat found into the set, while w.mu is held:
 // each changed path's delta of old to new, its new stamp, and the
-// directories to list again. When the shape of the set changed, the
-// named directories are listed again and what reconcile adds or drops
-// is appended too. w.mu is held.
-func (w *Watcher) absorb(changed []seenStamp, full bool, relist map[string]bool) (ds []delta) {
-	if relist == nil {
-		relist = map[string]bool{}
+// directories to list again. w.mu is held.
+func (w *Watcher) absorbLocked(changed []seenStamp, full bool, relist map[string]bool) (ds []delta, toRelist map[string]bool, reshape bool) {
+	toRelist = relist
+	addRelist := func(d string) {
+		if toRelist == nil {
+			toRelist = map[string]bool{}
+		}
+		toRelist[d] = true
 	}
-	reshape := full
+	reshape = full
 	for _, e := range changed {
 		p, s := e.path, e.st
-		old, ok := w.files[p]
-		if !ok || old == s {
-			continue // unchanged, or dropped while this scan ran
+		fe, ok := w.files[p]
+		if !ok || fe.gen != e.gen || fe.st == s {
+			continue // unchanged, or dropped/re-added while this scan ran
 		}
-		ds = append(ds, delta{p, old, s})
-		w.files[p] = s
+		old := fe.st
+		ds = append(ds, delta{path: p, old: old, new: s, gen: fe.gen})
+		w.files[p] = fileEntry{st: s, gen: fe.gen}
+		if old.dir != s.dir || !s.exist {
+			if parent := filepath.Dir(p); parent != p {
+				if _, listed := w.entries[parent]; listed {
+					addRelist(parent)
+				}
+			}
+		}
 		if old.dir != s.dir {
 			reshape = true
 		}
 		if s.dir {
 			if _, listed := w.entries[p]; listed {
-				relist[p] = true
+				addRelist(p)
 			}
 		}
 	}
 	if full {
 		for d := range w.entries {
-			relist[d] = true
+			addRelist(d)
 		}
 	}
-	if reshape || len(relist) > 0 {
-		ds = w.relistDirs(relist, ds)
-	}
-	return ds
+	return ds, toRelist, reshape
 }
 
-// relistDirs lists the named directories again, reconciles the set with
-// what is on disk now, and appends what appeared or went. w.mu is held.
+// relistDirs lists the named directories again outside w.mu, reconciles
+// the set with what is on disk now, and appends what appeared or went.
+// w.reconcileMu is held; w.mu must NOT be held.
 func (w *Watcher) relistDirs(relist map[string]bool, ds []delta) []delta {
-	for d := range relist {
-		if _, listed := w.entries[d]; listed {
-			w.entries[d] = w.readDir(d)
+	if len(relist) > 0 {
+		w.mu.Lock()
+		dirs := make([]string, 0, len(relist))
+		for d := range relist {
+			if _, listed := w.entries[d]; listed {
+				dirs = append(dirs, d)
+			}
 		}
+		w.mu.Unlock()
+
+		listings := make([]dirListing, len(dirs))
+		for i, d := range dirs {
+			listings[i] = w.scanDir(d)
+		}
+
+		w.mu.Lock()
+		for i, d := range dirs {
+			if _, listed := w.entries[d]; listed {
+				w.applyDirListing(d, listings[i])
+			}
+		}
+		w.mu.Unlock()
 	}
 	added, dropped := w.reconcile()
-	for _, p := range added {
-		if st := w.files[p]; st.exist {
-			ds = append(ds, delta{p, stamp{}, st})
+	for _, a := range added {
+		if a.st.exist {
+			ds = append(ds, delta{path: a.path, old: stamp{}, new: a.st, gen: a.gen})
 		}
 	}
 	return w.dropDeltas(ds, dropped)
@@ -330,7 +485,7 @@ func (w *Watcher) relistDirs(relist map[string]bool, ds []delta) []delta {
 
 // dropDeltas appends a delta for each dropped path that existed, and
 // empties the new stamp of a delta that already said the path changed,
-// so that the two amount to a removal. w.mu is held.
+// so that the two amount to a removal.
 func (w *Watcher) dropDeltas(ds []delta, dropped map[string]stamp) []delta {
 	if len(dropped) == 0 {
 		return ds
@@ -349,10 +504,32 @@ func (w *Watcher) dropDeltas(ds []delta, dropped map[string]stamp) []delta {
 		if i, ok := byPath[p]; ok {
 			ds[i].new = stamp{}
 		} else {
-			ds = append(ds, delta{p, st, stamp{}})
+			ds = append(ds, delta{path: p, old: st, new: stamp{}})
 		}
 	}
 	return ds
+}
+
+// foldDeltas collapses duplicate deltas for the same path in chronological
+// order into a single net transition (first.old -> last.new) before
+// eventsOf splits immediate events from looks.
+func foldDeltas(ds []delta) []delta {
+	if len(ds) <= 1 {
+		return ds
+	}
+	byPath := make(map[string]int, len(ds))
+	out := ds[:0]
+	for _, d := range ds {
+		if i, ok := byPath[d.path]; ok {
+			out[i].new = d.new
+			out[i].gen = d.gen
+		} else {
+			byPath[d.path] = len(out)
+			out = append(out, d)
+		}
+	}
+	clear(ds[len(out):])
+	return out
 }
 
 // look is a file being judged: one created or written, which is looked
@@ -360,11 +537,13 @@ func (w *Watcher) dropDeltas(ds []delta, dropped map[string]stamp) []delta {
 type look struct {
 	ev      Event
 	d       delta
-	content bool  // Content judges it
-	prev    stamp // as last seen
-	data    []byte
+	content bool   // Content judges it
+	prev    stamp  // as last seen
+	data    []byte // non-nil only while a steady empty file awaits Steady expiry
+	sum     string
+	hasSum  bool // Content.Sum was computed for a steady version
 	done    bool
-	steady  bool // it held still: data, if read, is a whole version
+	steady  bool // it held still
 }
 
 // steadyStep is the time between looks at a file that does not hold
@@ -375,8 +554,13 @@ const steadyStep = 5 * time.Millisecond
 // is looked at until it holds still, for up to Options.Steady across all
 // of them, and its content judged when Options.Content picks it.
 func (w *Watcher) judge(ds []delta) []Event {
+	return w.judgeCtx(context.Background(), ds)
+}
+
+func (w *Watcher) judgeCtx(ctx context.Context, ds []delta) []Event {
+	ds = foldDeltas(ds)
 	evs, looks := w.eventsOf(ds)
-	w.steady(looks)
+	w.steady(ctx, looks)
 	for _, l := range looks {
 		if ev, ok := w.settled(l); ok {
 			evs = append(evs, ev)
@@ -387,8 +571,9 @@ func (w *Watcher) judge(ds []delta) []Event {
 }
 
 // eventsOf says what each delta became: an event for a path made,
-// written, or removed, a removal also dropping the sum held of it, and,
-// for a file written, a look, to be watched until it holds still.
+// written, or removed, a removal or directory transition also dropping
+// the sum held of it, and, for a file written, a look, to be watched
+// until it holds still.
 func (w *Watcher) eventsOf(ds []delta) (evs []Event, looks []*look) {
 	for _, d := range ds {
 		ev, ok := d.event()
@@ -396,15 +581,14 @@ func (w *Watcher) eventsOf(ds []delta) (evs []Event, looks []*look) {
 			continue
 		}
 		if ev.Op == Remove || ev.Dir {
-			if ev.Op == Remove {
-				w.mu.Lock()
-				delete(w.sums, d.path)
-				w.mu.Unlock()
-			}
+			w.mu.Lock()
+			delete(w.sums, d.path)
+			w.mu.Unlock()
 			evs = append(evs, ev)
 			continue
 		}
-		looks = append(looks, &look{ev: ev, d: d, content: w.contentMatches(d.path), prev: d.new})
+		content := d.new.regular && w.contentMatches(d.path)
+		looks = append(looks, &look{ev: ev, d: d, content: content, prev: d.new})
 	}
 	return evs, looks
 }
@@ -423,8 +607,10 @@ func (d delta) event() (Event, bool) {
 		ev.Op, ev.Dir = Remove, d.old.dir
 	case d.old.dir && d.new.dir:
 		return Event{}, false // a directory's entries changed, which they say
+	case d.new.dir:
+		ev.Op, ev.Dir = Create, true // file replaced by a directory
 	default:
-		ev.Op, ev.Dir = Write, d.new.dir
+		ev.Op, ev.Dir = Write, false
 	}
 	return ev, true
 }
@@ -440,6 +626,7 @@ func (w *Watcher) filtered(evs []Event) []Event {
 			kept = append(kept, e)
 		}
 	}
+	clear(evs[len(kept):])
 	return kept
 }
 
@@ -453,16 +640,28 @@ func (w *Watcher) filtered(evs []Event) []Event {
 // still: a save truncates a file and then writes it, and a scan and a
 // look can both fall in between. One that stays empty is reported as it
 // is when the time is up.
-func (w *Watcher) steady(looks []*look) {
+func (w *Watcher) steady(ctx context.Context, looks []*look) {
 	if len(looks) == 0 {
 		return
 	}
 	deadline := time.Now().Add(w.o.Steady)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		left := false
 		for _, l := range looks {
 			if l.done {
 				continue
+			}
+			if ctx.Err() != nil {
+				return
 			}
 			w.lookOnce(l)
 			left = left || !l.done
@@ -470,34 +669,62 @@ func (w *Watcher) steady(looks []*look) {
 		if !left || w.o.Steady < 0 || time.Now().After(deadline) {
 			return
 		}
-		time.Sleep(steadyStep)
+		if timer == nil {
+			timer = time.NewTimer(steadyStep)
+		} else {
+			timer.Reset(steadyStep)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
 	}
 }
 
 // lookOnce looks at a file once more: one whose content is judged is
-// read whole between two stats, one that is not is only statted, and
-// either is done when it has gone or held still.
+// read whole between two stats and summed as soon as it stabilizes, one
+// that is not is only statted, and either is done when it has gone or
+// held still.
 func (w *Watcher) lookOnce(l *look) {
 	if l.content {
 		before := stat(l.d.path)
+		if !before.exist || !before.regular {
+			l.prev = before
+			l.data = nil
+			l.done = true
+			return
+		}
 		data, err := readFile(l.d.path)
 		after := stat(l.d.path)
 		l.prev = after
 		switch {
-		case !after.exist:
+		case !after.exist || !after.regular:
+			l.data = nil
 			l.done = true
 		case err == nil && before == after && len(data) > 0:
-			l.data, l.done, l.steady = data, true, true
+			l.sum = w.contentSum(l.d.path, data)
+			l.hasSum = true
+			l.data = nil
+			l.done, l.steady = true, true
+		case err == nil && before == after && len(data) == 0:
+			if data == nil {
+				data = []byte{}
+			}
+			l.data = data
 		case err != nil && !transient(err) && !os.IsNotExist(err):
+			l.data = nil
 			l.done = true // unreadable: reported as found
+		default:
+			l.data = nil
 		}
 		return
 	}
 	cur := stat(l.d.path)
 	switch {
-	case !cur.exist:
+	case !cur.exist || cur.dir != l.d.new.dir:
 		l.done = true
-	case cur == l.prev && cur.size > 0:
+	case cur == l.prev && (cur.size > 0 || !cur.regular):
 		l.done, l.steady = true, true
 	}
 	l.prev = cur
@@ -508,48 +735,76 @@ func (w *Watcher) lookOnce(l *look) {
 // again for what this look already saw.
 func (w *Watcher) settled(l *look) (Event, bool) {
 	ev, p, st := l.ev, l.d.path, l.prev
-	var sum string
-	computed := l.content && l.steady && l.data != nil
-	if computed {
-		sum = w.contentSum(p, l.data)
+	if l.content && !l.hasSum && st.exist && st.regular && l.data != nil {
+		l.sum = w.contentSum(p, l.data)
+		l.hasSum = true
+		l.data = nil
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if _, watched := w.files[p]; watched {
-		w.files[p] = st
+	fe, watched := w.files[p]
+	sameReg := watched && fe.gen == l.d.gen
+	if !sameReg {
+		w.mu.Unlock()
+		if !st.exist {
+			if ev.Op == Create {
+				return Event{}, false
+			}
+			ev.Op = Remove
+		}
+		return ev, true
 	}
 	if !st.exist {
 		// Gone while it was looked at.
 		delete(w.sums, p)
+		if w.roots[p] {
+			w.files[p] = fileEntry{st: st, gen: fe.gen}
+		} else {
+			delete(w.files, p)
+			if ents := w.entries[filepath.Dir(p)]; ents != nil {
+				delete(ents, p)
+			}
+		}
+		w.mu.Unlock()
 		if ev.Op == Create {
 			return Event{}, false
 		}
 		ev.Op = Remove
 		return ev, true
 	}
-	if !l.content {
+	if st.dir != l.d.new.dir {
+		// File turned into a directory during steady: leave w.files[p] at
+		// its pre-dir stamp and trigger a rescan so reconcile updates parent
+		// entries and discovers children.
+		delete(w.sums, p)
+		w.mu.Unlock()
+		w.Rescan()
 		return ev, true
 	}
-	if !computed {
+	w.files[p] = fileEntry{st: st, gen: fe.gen}
+	if !l.content {
+		w.mu.Unlock()
+		return ev, true
+	}
+	if !l.hasSum {
 		delete(w.sums, p)
+		w.mu.Unlock()
 		return ev, true
 	}
 	old, ok := w.sums[p]
-	if _, watched := w.files[p]; watched {
-		w.sums[p] = fileSum{st, sum}
-	}
-	ev.Same = ev.Op == Write && ok && old.st == l.d.old && old.sum == sum
+	w.sums[p] = fileSum{st, l.sum}
+	w.mu.Unlock()
+	ev.Same = ev.Op == Write && ok && old.st == l.d.old && old.sum == l.sum
 	return ev, true
 }
 
-// fingerprint takes, meanwhile, the Content sums a later edit of paths is
-// compared with, each with the stamp of the version read, or none for a
-// file that changed while it was read.
-func (w *Watcher) fingerprint(paths []string) {
-	var files []string
-	for _, p := range paths {
-		if w.contentMatches(p) {
-			files = append(files, p)
+// fingerprint takes, meanwhile, the Content sums a later edit of targets
+// is compared with, each with the stamp of the version read, or none for
+// a file that changed while it was read.
+func (w *Watcher) fingerprint(targets []pathGen) {
+	var files []pathGen
+	for _, t := range targets {
+		if w.contentMatches(t.path) {
+			files = append(files, t)
 		}
 	}
 	if len(files) == 0 {
@@ -560,20 +815,20 @@ func (w *Watcher) fingerprint(paths []string) {
 	w.bgMu.Unlock()
 	go func() {
 		defer w.bg.Done()
-		for _, p := range files {
-			before := stat(p)
-			if !before.exist || before.dir {
+		for _, t := range files {
+			before := stat(t.path)
+			if !before.exist || !before.regular {
 				continue
 			}
-			src, err := readFile(p)
-			if err != nil || stat(p) != before {
+			src, err := readFile(t.path)
+			if err != nil || stat(t.path) != before {
 				continue
 			}
-			sum := w.contentSum(p, src)
+			sum := w.contentSum(t.path, src)
 			w.mu.Lock()
-			_, watched := w.files[p]
-			if _, ok := w.sums[p]; watched && !ok {
-				w.sums[p] = fileSum{before, sum}
+			fe, watched := w.files[t.path]
+			if _, ok := w.sums[t.path]; watched && fe.gen == t.gen && !ok {
+				w.sums[t.path] = fileSum{before, sum}
 			}
 			w.mu.Unlock()
 		}

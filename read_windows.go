@@ -24,6 +24,13 @@ func readFile(name string) ([]byte, error) {
 	}
 	f := os.NewFile(uintptr(h), name)
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "read", Path: name, Err: errNotRegular}
+	}
 	return io.ReadAll(f)
 }
 

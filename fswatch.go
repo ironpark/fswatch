@@ -114,7 +114,12 @@ func (b *Batch) merge(o Batch) {
 			out = append(out, e)
 		}
 	}
+	clear(b.Changes[len(out):])
 	b.Changes = out
+	if len(b.Changes) == 0 {
+		b.At = time.Time{}
+		return
+	}
 	sortEvents(b.Changes)
 }
 
@@ -125,12 +130,19 @@ func then(a, b Event) (Event, bool) {
 	case a.Op == Create && b.Op == Remove:
 		return Event{}, false
 	case a.Op == Remove && b.Op != Remove:
-		b.Op, b.Same = Write, false
+		if b.Dir {
+			b.Op, b.Same = Create, false
+		} else {
+			b.Op, b.Same = Write, false
+		}
 		return b, true
 	case a.Op == Create:
 		b.Op, b.Same = Create, false
 		return b, true
 	case b.Op == Remove:
+		return b, true
+	case b.Dir:
+		b.Op, b.Same = Create, false
 		return b, true
 	}
 	b.Op, b.Same = Write, a.Same && b.Same
@@ -138,7 +150,7 @@ func then(a, b Event) (Event, bool) {
 }
 
 func sortEvents(es []Event) {
-	slices.SortFunc(es, func(a, b Event) int { return strings.Compare(a.Path, b.Path) })
+	slices.SortStableFunc(es, func(a, b Event) int { return strings.Compare(a.Path, b.Path) })
 }
 
 // dedupEvents folds in sorted order what one path said twice into the
@@ -160,6 +172,7 @@ func dedupEvents(evs []Event) []Event {
 		}
 		dedup = append(dedup, e)
 	}
+	clear(evs[len(dedup):])
 	return dedup
 }
 
@@ -280,15 +293,18 @@ type Watcher struct {
 	bgMu        sync.Mutex     // serializes bg.Add against bg.Wait
 	bg          sync.WaitGroup // fingerprinting
 	contentMu   sync.Mutex     // serializes Content.Match and Content.Sum
+	reconcileMu sync.Mutex     // serializes Add/Remove/Set and scan reconcile; always acquired before mu
 
-	mu    sync.Mutex
-	roots map[string]bool  // the paths given
-	files map[string]stamp // every path watched: the roots, and the entries found
+	mu     sync.Mutex
+	roots  map[string]bool      // the paths given
+	files  map[string]fileEntry // every path watched: the roots, and the entries found
+	genSeq uint64               // monotonic registration generation for w.files
 	// entries maps each directory whose entries are watched to them,
 	// each with whether it is a directory (not a link to one), which a
 	// recursive watch lists in turn.
 	entries     map[string]map[string]bool
 	sums        map[string]fileSum
+	outbox      *Batch            // undelivered changes, preserved across Run exits and canceled Sync
 	readErrs    map[string]string // last ReadDir error logged per dir, to avoid spam
 	pendingLogs []string          // log lines queued under w.mu, flushed after Unlock
 	ignoreGen   uint64            // last observed generation of *Ignore
@@ -320,7 +336,7 @@ func New(opts Options) *Watcher {
 		rescans:   make(chan struct{}, 1),
 		ready:     make(chan struct{}),
 		roots:     map[string]bool{},
-		files:     map[string]stamp{},
+		files:     map[string]fileEntry{},
 		entries:   map[string]map[string]bool{},
 		sums:      map[string]fileSum{},
 		readErrs:  map[string]string{},
@@ -392,7 +408,8 @@ func (w *Watcher) ignored(path string, isDir bool) bool {
 // as it is now, a directory's entries with it, and is not reported for
 // existing; a path that does not exist yet is reported when it appears.
 func (w *Watcher) Add(paths ...string) {
-	var stamped []string
+	var stamped []pathGen
+	w.reconcileMu.Lock()
 	w.mu.Lock()
 	for _, p := range paths {
 		if p == "" {
@@ -404,20 +421,25 @@ func (w *Watcher) Add(paths ...string) {
 			w.shape++
 		}
 		if _, ok := w.files[p]; !ok {
-			w.files[p] = stat(p)
-			stamped = append(stamped, p)
+			gen := w.addFileLocked(p, stat(p))
+			stamped = append(stamped, pathGen{p, gen})
 		}
 	}
-	found, _ := w.reconcile()
 	w.mu.Unlock()
+	found, _ := w.reconcile()
+	w.reconcileMu.Unlock()
 	w.flushLogs()
-	w.fingerprint(append(stamped, found...))
+	for _, f := range found {
+		stamped = append(stamped, pathGen{f.path, f.gen})
+	}
+	w.fingerprint(stamped)
 	w.reshaped()
 }
 
 // Remove stops watching paths, and what was watched only for being
 // found below them. Empty strings are ignored.
 func (w *Watcher) Remove(paths ...string) {
+	w.reconcileMu.Lock()
 	w.mu.Lock()
 	for _, p := range paths {
 		if p == "" {
@@ -429,8 +451,9 @@ func (w *Watcher) Remove(paths ...string) {
 			w.shape++
 		}
 	}
-	w.reconcile()
 	w.mu.Unlock()
+	w.reconcile()
+	w.reconcileMu.Unlock()
 	w.flushLogs()
 	w.reshaped()
 }
@@ -446,6 +469,8 @@ func (w *Watcher) Set(paths []string) (added []string) {
 			want[filepath.Clean(p)] = true
 		}
 	}
+	var stamped []pathGen
+	w.reconcileMu.Lock()
 	w.mu.Lock()
 	for p := range w.roots {
 		if !want[p] {
@@ -460,14 +485,21 @@ func (w *Watcher) Set(paths []string) (added []string) {
 		w.roots[p] = true
 		w.shape++
 		added = append(added, p)
-		if _, ok := w.files[p]; !ok {
-			w.files[p] = stat(p)
+		if fe, ok := w.files[p]; !ok {
+			gen := w.addFileLocked(p, stat(p))
+			stamped = append(stamped, pathGen{p, gen})
+		} else {
+			stamped = append(stamped, pathGen{p, fe.gen})
 		}
 	}
-	found, _ := w.reconcile()
 	w.mu.Unlock()
+	found, _ := w.reconcile()
+	w.reconcileMu.Unlock()
 	w.flushLogs()
-	w.fingerprint(append(found, added...))
+	for _, f := range found {
+		stamped = append(stamped, pathGen{f.path, f.gen})
+	}
+	w.fingerprint(stamped)
 	w.reshaped()
 	slices.Sort(added)
 	return added
@@ -640,9 +672,59 @@ func (w *Watcher) askRun(ctx context.Context, ch <-chan struct{}) (Batch, bool, 
 	}
 }
 
+func (w *Watcher) mergeOutbox(b Batch) {
+	if len(b.Changes) == 0 {
+		return
+	}
+	w.mu.Lock()
+	if w.outbox == nil {
+		cp := b
+		w.outbox = &cp
+	} else {
+		w.outbox.merge(b)
+		if len(w.outbox.Changes) == 0 {
+			w.outbox = nil
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (w *Watcher) peekOutbox() (Batch, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.outbox == nil || len(w.outbox.Changes) == 0 {
+		return Batch{}, false
+	}
+	return *w.outbox, true
+}
+
+func (w *Watcher) takeOutbox() Batch {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.outbox == nil {
+		return Batch{}
+	}
+	b := *w.outbox
+	w.outbox = nil
+	return b
+}
+
+func (w *Watcher) clearOutbox() {
+	w.mu.Lock()
+	w.outbox = nil
+	w.mu.Unlock()
+}
+
 func (w *Watcher) scanIdle(ctx context.Context) (Batch, error) {
 	defer w.setState(stateIdle)
-	return w.checkCtx(ctx, false, nil)
+	b, _, err := w.checkCtx(ctx, false, nil)
+	if len(b.Changes) > 0 {
+		w.mergeOutbox(b)
+	}
+	if err != nil {
+		return Batch{}, err
+	}
+	return w.takeOutbox(), nil
 }
 
 // Run watches until ctx is done and sends each batch of changes on out.
@@ -670,11 +752,13 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 			w.mu.Unlock()
 		}()
 	}
-	l := w.startRun(out)
+	l := w.startRun(ctx, out)
 	defer l.stop()
 	l.rewatch()
 	if w.Len() > 0 {
 		l.check(false, nil)
+	} else {
+		l.scanShape = l.watchShape
 	}
 	w.setState(stateRunning)
 	w.markReady()
@@ -686,7 +770,7 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 		case <-ctx.Done():
 			return
 		case send <- b:
-			l.outbox = nil
+			w.clearOutbox()
 		case <-wake:
 			l.woken()
 		case <-l.settle:
@@ -704,25 +788,25 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 }
 
 // runLoop is the state of one Run: the watcher it serves, the system
-// source it takes notices from (nil to poll), the shape of the set the
-// watches were made for, the polling ticker, and the batch waiting to
-// be sent, with the timer that lets changes landing close together
-// settle before a scan.
+// source it takes notices from (nil to poll), the shapes the watches and
+// last scan were made for, the polling ticker, and the timer that lets
+// changes landing close together settle before a scan.
 type runLoop struct {
-	w      *Watcher
-	out    chan<- Batch
-	src    source
-	shape  int
-	tick   *time.Ticker
-	outbox *Batch
-	settle <-chan time.Time
-	timer  *time.Timer
+	w          *Watcher
+	ctx        context.Context
+	out        chan<- Batch
+	src        source
+	watchShape int
+	scanShape  int
+	tick       *time.Ticker
+	settle     <-chan time.Time
+	timer      *time.Timer
 }
 
 // startRun assembles a run loop: the system source, if there is one, and
 // a ticker for polling or periodic rescans.
-func (w *Watcher) startRun(out chan<- Batch) *runLoop {
-	l := &runLoop{w: w, out: out, shape: -1}
+func (w *Watcher) startRun(ctx context.Context, out chan<- Batch) *runLoop {
+	l := &runLoop{w: w, ctx: ctx, out: out, watchShape: -1, scanShape: -1}
 	l.src = w.openSource()
 	if l.src == nil {
 		l.tick = time.NewTicker(w.o.Poll)
@@ -780,14 +864,14 @@ func (l *runLoop) rewatch() bool {
 	w.mu.Lock()
 	s := w.shape
 	var dirs []string
-	if s != l.shape && l.src != nil {
+	if s != l.watchShape && l.src != nil {
 		dirs = w.dirs()
 	}
 	w.mu.Unlock()
-	if s == l.shape {
+	if s == l.watchShape {
 		return false
 	}
-	l.shape = s
+	l.watchShape = s
 	if l.src != nil {
 		if err := l.src.watch(dirs); err != nil {
 			l.fallBack(err)
@@ -798,12 +882,13 @@ func (l *runLoop) rewatch() bool {
 
 // check scans and holds on to what changed, for the loop to send.
 func (l *runLoop) check(full bool, relist map[string]bool) {
-	if b := l.w.check(full, relist); len(b.Changes) > 0 {
-		if l.outbox == nil {
-			l.outbox = &b
-		} else {
-			l.outbox.merge(b)
-		}
+	watchedBefore := l.watchShape
+	b, snapShape, err := l.w.checkCtx(l.ctx, full, relist)
+	if len(b.Changes) > 0 {
+		l.w.mergeOutbox(b)
+	}
+	if err == nil && snapShape == watchedBefore {
+		l.scanShape = snapShape
 	}
 	l.rewatch()
 }
@@ -811,10 +896,10 @@ func (l *runLoop) check(full bool, relist map[string]bool) {
 // pending says what the loop may send: the batch found and not sent
 // yet, or nothing, for a nil channel whose case is never ready.
 func (l *runLoop) pending() (chan<- Batch, Batch) {
-	if l.outbox == nil {
-		return nil, Batch{}
+	if b, ok := l.w.peekOutbox(); ok {
+		return l.out, b
 	}
-	return l.out, *l.outbox
+	return nil, Batch{}
 }
 
 // notices is the channel the system's notices arrive on, or nil while
@@ -869,7 +954,8 @@ func (l *runLoop) onSettle() {
 // scans once, to close the window between Add and Set stamping paths and
 // the new watches being live.
 func (l *runLoop) onChanged() {
-	if l.rewatch() {
+	rewatched := l.rewatch()
+	if rewatched || l.scanShape != l.watchShape {
 		l.check(false, nil)
 	}
 }
@@ -911,13 +997,10 @@ func (l *runLoop) serve(runCtx context.Context, req syncReq) {
 		}
 	}
 	l.check(full, relist)
-	var b Batch
-	if l.outbox != nil {
-		b = *l.outbox
-	}
+	b, _ := l.w.peekOutbox()
 	select {
 	case req.reply <- b:
-		l.outbox = nil
+		l.w.clearOutbox()
 	case <-req.ctx.Done():
 	case <-runCtx.Done():
 	}
