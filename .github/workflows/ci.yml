@@ -30,24 +30,19 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        run: go test -race -shuffle=on ./...
       # Where cgo is the default, once more without it: on macOS FSEvents
       # calls back into Go on a thread of its own, which purego's fakecgo
       # then makes possible.
       - name: Test without cgo
         shell: bash
         run: CGO_ENABLED=0 go test ./...
+      - name: Stress smoke (macOS)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: FSWATCH_STRESS=2s go test -run TestSourceStress ./...
 
-  race:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - run: go test -race ./...
-
-  # Every platform's files compile, whichever one the tests ran on.
+  # Every platform's files and tests compile, whichever one the tests ran on.
   cross:
     runs-on: ubuntu-latest
     steps:
@@ -58,4 +53,5 @@ jobs:
       - run: |
           for p in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64; do
             GOOS=${p%/*} GOARCH=${p#*/} go vet ./...
+            GOOS=${p%/*} GOARCH=${p#*/} go test -c -o /dev/null ./...
           done
