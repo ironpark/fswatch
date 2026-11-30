@@ -36,12 +36,14 @@
 //
 // # What is reported
 //
-// Changes found close together are gathered for [Options.Settle] and sent
-// as one [Batch]; changes found while nobody receives join the batch
-// waiting to be sent. Each [Event] is a [Create], [Write] or [Remove] of a
-// path. A rename is a Remove of the old name and a Create of the new one;
-// a file saved by renaming another over it is a Write, as is a file
-// deleted and made again between two scans.
+// Notifications from the operating system are gathered for [Options.Settle]
+// before a scan runs, so the steps of one save become one scan and one
+// [Batch]; polling scans on [Options.Poll] without using [Options.Settle].
+// Changes found while nobody receives join the batch waiting to be sent.
+// Each [Event] is a [Create], [Write] or [Remove] of a path. A rename is
+// a Remove of the old name and a Create of the new one; a file saved by
+// renaming another over it is a Write, as is a file deleted and made
+// again between two scans.
 //
 // A file that is found empty, or still changing, is looked at again for
 // up to [Options.Steady] before it is reported, since a save that
@@ -50,9 +52,13 @@
 // edit changed anything that matters to the caller, such as a source
 // file's tokens; such an edit is reported with [Event.Same] set.
 //
-// [Ignore] is a ready-made [Options.Ignore]: editor temporary files,
-// version control directories and node_modules by default, chosen
-// directories, and, optionally, what git ignores.
+// [DefaultIgnore] returns a ready-made [Options.Ignore] that leaves out
+// editor temporary files, version control directories and node_modules;
+// [NewIgnore] builds an [Ignore] with custom patterns, chosen directories
+// and, optionally, what git ignores. When git rules are enabled, a
+// [Watcher] or [Tree] resets the cache automatically when a .gitignore
+// inside a watched directory changes; call [Ignore.Reset] for external
+// rules such as core.excludesFile.
 //
 // # Being woken only
 //

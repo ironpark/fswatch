@@ -10,11 +10,14 @@ go get github.com/ironpark/fswatch
 ```
 
 ```go
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+defer stop()
+
 w := fswatch.New(fswatch.Options{
 	Recursive: true,
 	Ignore:    fswatch.DefaultIgnore(),
 })
-w.Add(dir)
+w.Add(".")
 
 out := make(chan fswatch.Batch)
 go func() {
