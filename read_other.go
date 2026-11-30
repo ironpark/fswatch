@@ -3,7 +3,6 @@
 package fswatch
 
 import (
-	"io"
 	"os"
 	"syscall"
 )
@@ -24,7 +23,7 @@ func readFile(name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, &os.PathError{Op: "read", Path: name, Err: errNotRegular}
 	}
-	return io.ReadAll(f)
+	return readRegular(f, fi.Size())
 }
 
 func transient(error) bool { return false }

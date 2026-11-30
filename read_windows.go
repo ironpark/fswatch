@@ -2,7 +2,6 @@ package fswatch
 
 import (
 	"errors"
-	"io"
 	"os"
 	"syscall"
 )
@@ -31,7 +30,7 @@ func readFile(name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, &os.PathError{Op: "read", Path: name, Err: errNotRegular}
 	}
-	return io.ReadAll(f)
+	return readRegular(f, fi.Size())
 }
 
 // transient reports whether err is Windows refusing because a file is open

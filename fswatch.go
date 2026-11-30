@@ -81,6 +81,16 @@ func (b Batch) Paths() []string {
 	return out
 }
 
+// isStrictlySortedEvents reports whether es is strictly increasing by Path.
+func isStrictlySortedEvents(es []Event) bool {
+	for i := 1; i < len(es); i++ {
+		if es[i-1].Path >= es[i].Path {
+			return false
+		}
+	}
+	return true
+}
+
 // merge adds o to b: a path in both takes the outcome of the two changes
 // in turn.
 func (b *Batch) merge(o Batch) {
@@ -89,6 +99,41 @@ func (b *Batch) merge(o Batch) {
 	}
 	if b.At.IsZero() || !o.At.IsZero() && o.At.Before(b.At) {
 		b.At = o.At
+	}
+	if isStrictlySortedEvents(b.Changes) && isStrictlySortedEvents(o.Changes) {
+		if len(b.Changes) == 0 {
+			b.Changes = slices.Clone(o.Changes)
+			return
+		}
+		out := make([]Event, 0, len(b.Changes)+len(o.Changes))
+		i, j := 0, 0
+		for i < len(b.Changes) && j < len(o.Changes) {
+			a, c := b.Changes[i], o.Changes[j]
+			switch strings.Compare(a.Path, c.Path) {
+			case -1:
+				out = append(out, a)
+				i++
+			case 1:
+				out = append(out, c)
+				j++
+			default:
+				if m, keep := then(a, c); keep {
+					out = append(out, m)
+				}
+				i++
+				j++
+			}
+		}
+		out = append(out, b.Changes[i:]...)
+		out = append(out, o.Changes[j:]...)
+		if len(out) == 0 {
+			clear(b.Changes)
+			b.Changes = nil
+			b.At = time.Time{}
+			return
+		}
+		b.Changes = out
+		return
 	}
 	byPath := make(map[string]int, len(b.Changes))
 	for i, e := range b.Changes {
@@ -356,8 +401,12 @@ func (w *Watcher) ignoreRules() *Ignore {
 	return nil
 }
 
+func (w *Watcher) hasContent() bool {
+	return w.o.Content.Match != nil && w.o.Content.Sum != nil
+}
+
 func (w *Watcher) contentMatches(path string) bool {
-	if w.o.Content.Match == nil || w.o.Content.Sum == nil {
+	if !w.hasContent() {
 		return false
 	}
 	w.contentMu.Lock()
@@ -417,15 +466,47 @@ func (w *Watcher) ignoredBelow(root, path string, isDir bool) bool {
 }
 
 // rootForLocked returns the deepest watched root containing path, or "".
-// w.mu is held.
+// path must already be cleaned. w.mu is held.
 func (w *Watcher) rootForLocked(path string) string {
-	best := ""
-	for r := range w.roots {
-		if within(r, path) && (best == "" || (r != best && within(best, r))) {
-			best = r
+	n := len(w.roots)
+	if n == 0 || path == "" {
+		return ""
+	}
+	if n == 1 {
+		for r := range w.roots {
+			if within(r, path) {
+				return r
+			}
+		}
+		return ""
+	}
+	if w.roots[path] {
+		return path
+	}
+	volLen := len(filepath.VolumeName(path))
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] != filepath.Separator {
+			continue
+		}
+		if i == 0 {
+			if cand := path[:1]; w.roots[cand] && within(cand, path) {
+				return cand
+			}
+			break
+		}
+		if volLen > 0 && i == volLen {
+			if cand := path[:i+1]; w.roots[cand] && within(cand, path) {
+				return cand
+			}
+		}
+		if cand := path[:i]; w.roots[cand] && within(cand, path) {
+			return cand
 		}
 	}
-	return best
+	if w.roots["."] && within(".", path) {
+		return "."
+	}
+	return ""
 }
 
 func (w *Watcher) rootFor(path string) string {
@@ -438,31 +519,99 @@ func (w *Watcher) rootFor(path string) string {
 // as it is now, a directory's entries with it, and is not reported for
 // existing; a path that does not exist yet is reported when it appears.
 func (w *Watcher) Add(paths ...string) {
+	var stackClean [4]string
+	clean := stackClean[:0]
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, filepath.Clean(p))
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+
+	hasContent := w.hasContent()
 	var stamped []pathGen
 	w.reconcileMu.Lock()
+
+	var stackNeed [4]string
+	needStat := stackNeed[:0]
 	w.mu.Lock()
-	for _, p := range paths {
-		if p == "" {
-			continue
+	for _, p := range clean {
+		if _, ok := w.files[p]; !ok {
+			needStat = append(needStat, p)
 		}
-		p = filepath.Clean(p)
+	}
+	w.mu.Unlock()
+
+	var stackSt [4]stamp
+	statted := stackSt[:0]
+	for _, p := range needStat {
+		statted = append(statted, stat(p))
+	}
+	var statByPath map[string]stamp
+	if len(needStat) > 4 {
+		statByPath = make(map[string]stamp, len(needStat))
+		for i, p := range needStat {
+			statByPath[p] = statted[i]
+		}
+	}
+	lookupStamp := func(p string) (stamp, bool) {
+		if statByPath != nil {
+			st, ok := statByPath[p]
+			return st, ok
+		}
+		for i, np := range needStat {
+			if np == p {
+				return statted[i], true
+			}
+		}
+		return stamp{}, false
+	}
+
+	needReconcile := false
+	w.mu.Lock()
+	for _, p := range clean {
 		if !w.roots[p] {
 			w.roots[p] = true
 			w.shape++
 		}
-		if _, ok := w.files[p]; !ok {
-			gen := w.addFileLocked(p, stat(p))
-			stamped = append(stamped, pathGen{p, gen})
+		fe, ok := w.files[p]
+		if !ok {
+			st, found := lookupStamp(p)
+			if !found {
+				st = stat(p)
+			}
+			gen := w.addFileLocked(p, st)
+			if hasContent {
+				stamped = append(stamped, pathGen{p, gen})
+			}
+			fe = fileEntry{st: st, gen: gen}
+		}
+		if fe.st.dir() {
+			if _, listed := w.entries[p]; !listed {
+				needReconcile = true
+			}
 		}
 	}
+	if !needReconcile {
+		w.peak = max(w.peak, len(w.files))
+	}
 	w.mu.Unlock()
-	found, _ := w.reconcile()
+
+	if needReconcile {
+		found, _ := w.reconcile()
+		if hasContent {
+			for _, f := range found {
+				stamped = append(stamped, pathGen{f.path, f.gen})
+			}
+		}
+	}
 	w.reconcileMu.Unlock()
 	w.flushLogs()
-	for _, f := range found {
-		stamped = append(stamped, pathGen{f.path, f.gen})
+	if len(stamped) > 0 {
+		w.fingerprint(stamped)
 	}
-	w.fingerprint(stamped)
 	w.reshaped()
 }
 
@@ -499,13 +648,36 @@ func (w *Watcher) Set(paths []string) (added []string) {
 			want[filepath.Clean(p)] = true
 		}
 	}
+	hasContent := w.hasContent()
 	var stamped []pathGen
 	w.reconcileMu.Lock()
+
+	var needStat []string
+	w.mu.Lock()
+	for p := range want {
+		if !w.roots[p] {
+			if _, ok := w.files[p]; !ok {
+				needStat = append(needStat, p)
+			}
+		}
+	}
+	w.mu.Unlock()
+
+	var statByPath map[string]stamp
+	if len(needStat) > 0 {
+		statByPath = make(map[string]stamp, len(needStat))
+		for _, p := range needStat {
+			statByPath[p] = stat(p)
+		}
+	}
+
+	needReconcile := false
 	w.mu.Lock()
 	for p := range w.roots {
 		if !want[p] {
 			delete(w.roots, p)
 			w.shape++
+			needReconcile = true
 		}
 	}
 	for p := range want {
@@ -515,21 +687,43 @@ func (w *Watcher) Set(paths []string) (added []string) {
 		w.roots[p] = true
 		w.shape++
 		added = append(added, p)
-		if fe, ok := w.files[p]; !ok {
-			gen := w.addFileLocked(p, stat(p))
-			stamped = append(stamped, pathGen{p, gen})
-		} else {
+		fe, ok := w.files[p]
+		if !ok {
+			st, found := statByPath[p]
+			if !found {
+				st = stat(p)
+			}
+			gen := w.addFileLocked(p, st)
+			if hasContent {
+				stamped = append(stamped, pathGen{p, gen})
+			}
+			fe = fileEntry{st: st, gen: gen}
+		} else if hasContent {
 			stamped = append(stamped, pathGen{p, fe.gen})
 		}
+		if fe.st.dir() {
+			if _, listed := w.entries[p]; !listed {
+				needReconcile = true
+			}
+		}
+	}
+	if !needReconcile {
+		w.peak = max(w.peak, len(w.files))
 	}
 	w.mu.Unlock()
-	found, _ := w.reconcile()
+	if needReconcile {
+		found, _ := w.reconcile()
+		if hasContent {
+			for _, f := range found {
+				stamped = append(stamped, pathGen{f.path, f.gen})
+			}
+		}
+	}
 	w.reconcileMu.Unlock()
 	w.flushLogs()
-	for _, f := range found {
-		stamped = append(stamped, pathGen{f.path, f.gen})
+	if len(stamped) > 0 {
+		w.fingerprint(stamped)
 	}
-	w.fingerprint(stamped)
 	w.reshaped()
 	slices.Sort(added)
 	return added
@@ -1106,31 +1300,54 @@ func (w *Watcher) dirs() (entryDirs, parentDirs []string) {
 // scan, and which directories are to be listed again: one is watched, or
 // is not ignored and is in a directory whose entries are.
 func (w *Watcher) relevant(paths []string) (scan bool, relist map[string]bool) {
-	relist = map[string]bool{}
+	addRelist := func(d string) {
+		if relist == nil {
+			relist = map[string]bool{}
+		}
+		relist[d] = true
+	}
 	type candidate struct {
 		path string
 		root string
 	}
 	var maybe []candidate
+	noIgnore := w.o.Ignore == nil
 	w.mu.Lock()
 	for _, p := range paths {
 		p = filepath.Clean(p)
 		if _, ok := w.files[p]; ok {
 			scan = true
 			if _, listed := w.entries[p]; listed {
-				relist[p] = true
+				addRelist(p)
 			}
 			continue
 		}
-		if _, listed := w.entries[filepath.Dir(p)]; listed {
-			maybe = append(maybe, candidate{path: p, root: w.rootForLocked(p)})
+		parent := filepath.Dir(p)
+		if _, listed := w.entries[parent]; listed {
+			if noIgnore {
+				scan = true
+				addRelist(parent)
+			} else {
+				maybe = append(maybe, candidate{path: p, root: w.rootForLocked(p)})
+			}
 		}
 	}
 	w.mu.Unlock()
+	if len(maybe) == 0 {
+		return scan, relist
+	}
+	ig := w.ignoreRules()
+	noGitIgnore := ig != nil && !ig.usesGit()
 	for _, c := range maybe {
-		if !w.ignoredBelow(c.root, c.path, isDir(c.path)) {
+		var ignored bool
+		if noGitIgnore {
+			ignored = ig.matchNoGitBelow(c.root, c.path)
+		} else {
+			ignored = w.ignoredBelow(c.root, c.path, isDir(c.path))
+		}
+		if !ignored {
 			scan = true
-			relist[filepath.Dir(c.path)] = true
+			addRelist(filepath.Dir(c.path))
 		}
 	}
 	return scan, relist

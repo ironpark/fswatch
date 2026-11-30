@@ -783,7 +783,7 @@ func TestSetRewatchCatchesConcurrentChange(t *testing.T) {
 // Duplicate Remove deltas for the same path produce a single Remove event.
 func TestJudgeDeduplicatesRemoves(t *testing.T) {
 	w := New(Options{NoNotify: true, Steady: -1})
-	st := stamp{exist: true, size: 4}
+	st := stamp{flags: stampExist, size: 4}
 	evs := w.judge([]delta{
 		{path: "/tmp/a", old: st, new: stamp{}},
 		{path: "/tmp/a", old: st, new: stamp{}},
@@ -1361,7 +1361,7 @@ func TestFileDirTransitionsAndSettledSafety(t *testing.T) {
 			ev:      ev(Write, p),
 			d:       delta{path: p, old: oldEntry.st, new: oldEntry.st, gen: oldEntry.gen},
 			content: true,
-			prev:    stamp{exist: true, regular: true, size: 0},
+			prev:    stamp{flags: stampExist | stampRegular, size: 0},
 			sum:     "stale",
 			hasSum:  true,
 			done:    true,
