@@ -19,12 +19,7 @@ w := fswatch.New(fswatch.Options{
 })
 w.Add(".")
 
-out := make(chan fswatch.Batch)
-go func() {
-	defer close(out)
-	w.Run(ctx, out)
-}()
-for b := range out {
+for b := range w.Batches(ctx) {
 	for _, e := range b.Changes {
 		fmt.Println(e.Op, e.Path)
 	}

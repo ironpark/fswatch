@@ -32,6 +32,24 @@ func (f IgnoreFunc) Ignore(path string, isDir bool) bool {
 	return f != nil && f(path, isDir)
 }
 
+// normalizeIgnorer converts typed-nil (*Ignore)(nil) and IgnoreFunc(nil)
+// into a true nil Ignorer so fast paths checking Ignore == nil trigger.
+func normalizeIgnorer(ig Ignorer) Ignorer {
+	switch v := ig.(type) {
+	case nil:
+		return nil
+	case *Ignore:
+		if v == nil {
+			return nil
+		}
+	case IgnoreFunc:
+		if v == nil {
+			return nil
+		}
+	}
+	return ig
+}
+
 var defaultPatterns = []string{
 	".git", ".hg", ".svn", "node_modules", ".DS_Store",
 	"*~", ".#*", "#*#",
@@ -49,29 +67,38 @@ func DefaultPatterns() []string {
 	return slices.Clone(defaultPatterns)
 }
 
+// IgnorePath pairs a path with whether it is a directory for [Ignore.IgnoreAll].
+type IgnorePath struct {
+	Path  string
+	IsDir bool
+}
+
 // IgnoreOptions configure an [Ignore].
 type IgnoreOptions struct {
 	// Defaults includes [DefaultPatterns] in addition to Patterns.
 	Defaults bool
-	// Patterns are matched, with path.Match, against each element of a
-	// path: a match leaves out the path and all below it, wherever the
-	// element is.
+	// Patterns are matched, with path.Match, against each single path
+	// element (not a multi-segment path): a match leaves out the path and
+	// all below it, wherever the element is. Patterns must not contain '/'.
 	Patterns []string
 	// Dirs are directories left out with all below them, such as a
 	// build's output.
 	Dirs []string
 	// Git also leaves out what git ignores, by its .gitignore files,
 	// .git/info/exclude and core.excludesFile, for a path in a git work
-	// tree. Git is asked, with git check-ignore, once for each work tree
-	// in a call to IgnoredAll, and once for each directory in a call to
-	// Ignore, which asks about the directory's other entries meanwhile.
-	// A [Watcher] or [Tree] using an *Ignore resets it automatically when
-	// a .gitignore changes; [Ignore.Reset] may also be called directly.
+	// tree. Git is asked, with git check-ignore, in bounded batches per
+	// work tree. A [Watcher] or [Tree] using an *Ignore resets it
+	// automatically when a .gitignore changes; call [Ignore.Reset] for
+	// external rules or tracked-index changes.
 	Git bool
-	// Fallback are patterns, as Patterns, that apply where git's rules
-	// do not: without Git, outside a work tree, or where git is not
-	// installed or fails.
+	// Fallback are single-element patterns, as Patterns, that apply where
+	// git's rules do not: without Git, outside a work tree, or where git
+	// is not installed or fails. Patterns must not contain '/'.
 	Fallback []string
+	// Extra, when set, is consulted as an additional [Ignorer] alongside
+	// Patterns, Dirs, and Git without sacrificing *Ignore's root-scoping,
+	// git batching, or automatic .gitignore cache resets.
+	Extra Ignorer
 	// Logf, when set, is told when git ignore rules cannot be used and
 	// Fallback applies instead.
 	Logf func(format string, args ...any)
@@ -212,14 +239,21 @@ const ignoreCacheMax = 50000
 const gitBatchChunk = 4096
 
 // NewIgnore returns the rules opts describes, returning an error if any
-// pattern in Patterns or Fallback has invalid [path.Match] syntax.
+// pattern in Patterns or Fallback has invalid [path.Match] syntax or
+// contains '/' (patterns match single path elements).
 func NewIgnore(opts IgnoreOptions) (*Ignore, error) {
 	for _, pat := range opts.Patterns {
+		if strings.ContainsRune(pat, '/') {
+			return nil, fmt.Errorf("fswatch: invalid ignore pattern %q: must match a single path element (no '/')", pat)
+		}
 		if _, err := path.Match(pat, ""); err != nil {
 			return nil, fmt.Errorf("fswatch: invalid ignore pattern %q: %w", pat, err)
 		}
 	}
 	for _, pat := range opts.Fallback {
+		if strings.ContainsRune(pat, '/') {
+			return nil, fmt.Errorf("fswatch: invalid fallback ignore pattern %q: must match a single path element (no '/')", pat)
+		}
 		if _, err := path.Match(pat, ""); err != nil {
 			return nil, fmt.Errorf("fswatch: invalid fallback ignore pattern %q: %w", pat, err)
 		}
@@ -229,6 +263,7 @@ func NewIgnore(opts IgnoreOptions) (*Ignore, error) {
 		tops:  map[string]string{},
 	}
 	ig.o.Logf = opts.Logf
+	ig.o.Extra = normalizeIgnorer(opts.Extra)
 	if opts.Defaults {
 		ig.o.Defaults = true
 		ig.o.Patterns = append(ig.o.Patterns, defaultPatterns...)
@@ -270,6 +305,10 @@ func (ig *Ignore) logf(format string, args ...any) {
 
 func (ig *Ignore) usesGit() bool {
 	return ig != nil && ig.o.Git && ig.git != ""
+}
+
+func (ig *Ignore) hasExtra() bool {
+	return ig != nil && ig.o.Extra != nil
 }
 
 func (ig *Ignore) generation() uint64 {
@@ -336,38 +375,36 @@ func (ig *Ignore) Ignore(path string, isDir bool) bool {
 		return false
 	}
 	if ig.git == "" {
-		return ig.matchNoGit(path)
+		return ig.matchNoGit(path) || (ig.o.Extra != nil && ig.o.Extra.Ignore(path, isDir))
+	}
+	if ig.o.Extra != nil && ig.o.Extra.Ignore(path, isDir) {
+		return true
 	}
 	return ig.filter("", []string{path}, []bool{isDir}, true)[0]
 }
 
-// Ignored reports whether path is left out.
-func (ig *Ignore) Ignored(path string) bool {
-	if ig == nil || path == "" {
-		return false
-	}
-	if ig.git == "" {
-		return ig.matchNoGit(path)
-	}
-	return ig.filter("", []string{path}, nil, true)[0]
-}
-
-// IgnoredAll reports, for each of paths, whether it is left out, asking
-// git at most once for each work tree.
-func (ig *Ignore) IgnoredAll(paths []string) []bool {
+// IgnoreAll reports, for each entry in paths, whether it is left out,
+// batching git check-ignore calls per work tree.
+func (ig *Ignore) IgnoreAll(paths []IgnorePath) []bool {
 	out := make([]bool, len(paths))
 	if ig == nil || len(paths) == 0 {
 		return out
 	}
 	if ig.git == "" {
 		for i, p := range paths {
-			if p != "" {
-				out[i] = ig.matchNoGit(p)
+			if p.Path != "" {
+				out[i] = ig.matchNoGit(p.Path) || (ig.o.Extra != nil && ig.o.Extra.Ignore(p.Path, p.IsDir))
 			}
 		}
 		return out
 	}
-	return ig.filter("", paths, nil, false)
+	ps := make([]string, len(paths))
+	ds := make([]bool, len(paths))
+	for i, p := range paths {
+		ps[i] = p.Path
+		ds[i] = p.IsDir
+	}
+	return ig.filter("", ps, ds, false)
 }
 
 // ignoreBelow reports whether path below watched root is left out.
@@ -381,7 +418,10 @@ func (ig *Ignore) ignoreBelow(root, path string, isDir bool) bool {
 		return ig.Ignore(path, isDir)
 	}
 	if ig.git == "" {
-		return ig.matchNoGitBelow(root, path)
+		return ig.matchNoGitBelow(root, path) || (ig.o.Extra != nil && ig.o.Extra.Ignore(path, isDir))
+	}
+	if ig.o.Extra != nil && ig.o.Extra.Ignore(path, isDir) {
+		return true
 	}
 	return ig.filter(root, []string{path}, []bool{isDir}, true)[0]
 }
@@ -453,6 +493,10 @@ func (ig *Ignore) ignoredEntries(root, dir string, names []string, isDirs []bool
 			}
 			if hasDirs && ig.inDirsBelow(absRoot, filepath.Join(absDir, name)) {
 				out[i] = true
+				continue
+			}
+			if ig.o.Extra != nil && ig.o.Extra.Ignore(filepath.Join(dir, name), isDirAt(isDirs, i)) {
+				out[i] = true
 			}
 		}
 		return out
@@ -473,7 +517,12 @@ func (ig *Ignore) ignoredEntries(root, dir string, names []string, isDirs []bool
 			out[i] = true
 			continue
 		}
-		keys[i] = cacheKey{path: absP, isDir: isDirAt(isDirs, i)}
+		d := isDirAt(isDirs, i)
+		if ig.o.Extra != nil && ig.o.Extra.Ignore(filepath.Join(dir, name), d) {
+			out[i] = true
+			continue
+		}
+		keys[i] = cacheKey{path: absP, isDir: d}
 		pending = append(pending, i)
 	}
 	if len(pending) == 0 {
@@ -540,13 +589,14 @@ func (ig *Ignore) scanDirNoGit(root, dir string, des []os.DirEntry) map[string]b
 			var out map[string]bool
 			for _, de := range des {
 				p := filepath.Join(dir, de.Name())
-				if ig.matchNoGitBelow(root, p) {
+				d := de.IsDir()
+				if ig.matchNoGitBelow(root, p) || (ig.o.Extra != nil && ig.o.Extra.Ignore(p, d)) {
 					continue
 				}
 				if out == nil {
 					out = map[string]bool{}
 				}
-				out[p] = de.IsDir()
+				out[p] = d
 			}
 			return out
 		}
@@ -573,14 +623,33 @@ func (ig *Ignore) scanDirNoGit(root, dir string, des []os.DirEntry) map[string]b
 
 	var stackKeep [64]int
 	keep := stackKeep[:0]
+	var keepJoined []string
+	sameDir := hasDirs && dir == absDir
+	hasExtra := ig.o.Extra != nil
 	for i, de := range des {
 		name := de.Name()
 		if name != "" {
 			if ig.patterns.matchElement(name) || ig.fallback.matchElement(name) {
 				continue
 			}
-			if hasDirs && ig.inDirsBelow(absRoot, filepath.Join(absDir, name)) {
-				continue
+			var joined string
+			if hasDirs {
+				joined = filepath.Join(absDir, name)
+				if ig.inDirsBelow(absRoot, joined) {
+					continue
+				}
+			}
+			if hasExtra {
+				p := joined
+				if !sameDir || p == "" {
+					p = filepath.Join(dir, name)
+				}
+				if ig.o.Extra.Ignore(p, de.IsDir()) {
+					continue
+				}
+			}
+			if sameDir && joined != "" {
+				keepJoined = append(keepJoined, joined)
 			}
 		}
 		keep = append(keep, i)
@@ -589,9 +658,15 @@ func (ig *Ignore) scanDirNoGit(root, dir string, des []os.DirEntry) map[string]b
 		return nil
 	}
 	out := make(map[string]bool, len(keep))
-	for _, i := range keep {
+	for j, i := range keep {
 		de := des[i]
-		out[filepath.Join(dir, de.Name())] = de.IsDir()
+		var p string
+		if sameDir && j < len(keepJoined) && de.Name() != "" {
+			p = keepJoined[j]
+		} else {
+			p = filepath.Join(dir, de.Name())
+		}
+		out[p] = de.IsDir()
 	}
 	return out
 }
@@ -600,8 +675,12 @@ func (ig *Ignore) scanDirNoGit(root, dir string, des []os.DirEntry) map[string]b
 // across all directories by work tree so a whole frontier or relist batch runs
 // as few git check-ignore subprocesses as possible.
 func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
+	return ig.scanDirsGitCtx(context.Background(), dirs)
+}
+
+func (ig *Ignore) scanDirsGitCtx(ctx context.Context, dirs []dirRoot) []dirListing {
 	listings := make([]dirListing, len(dirs))
-	if len(dirs) == 0 {
+	if len(dirs) == 0 || ctx.Err() != nil {
 		return listings
 	}
 
@@ -617,14 +696,21 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 	dirFallbacks := make([]bool, len(dirs))
 	var pending []pendingEntry
 
-	addEntry := func(dirIdx int, name string, isDir bool) {
+	addEntry := func(dirIdx int, name string, absP string, isDir bool) {
 		if listings[dirIdx].entries == nil {
 			listings[dirIdx].entries = map[string]bool{}
 		}
-		listings[dirIdx].entries[filepath.Join(dirs[dirIdx].dir, name)] = isDir
+		if absP != "" && dirs[dirIdx].dir == dirAbs[dirIdx] {
+			listings[dirIdx].entries[absP] = isDir
+		} else {
+			listings[dirIdx].entries[filepath.Join(dirs[dirIdx].dir, name)] = isDir
+		}
 	}
 
 	for i, dr := range dirs {
+		if ctx.Err() != nil {
+			return listings
+		}
 		des, err := os.ReadDir(dr.dir)
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -651,7 +737,7 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 				ignored := ig.ignoredEntries(dr.root, dr.dir, names, isDirs)
 				for j, name := range names {
 					if !ignored[j] {
-						addEntry(i, name, isDirs[j])
+						addEntry(i, name, "", isDirs[j])
 					}
 				}
 				continue
@@ -689,6 +775,15 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 				continue
 			}
 			d := de.IsDir()
+			if ig.o.Extra != nil {
+				p := absP
+				if dr.dir != absDir {
+					p = filepath.Join(dr.dir, name)
+				}
+				if ig.o.Extra.Ignore(p, d) {
+					continue
+				}
+			}
 			pending = append(pending, pendingEntry{
 				dirIdx: i,
 				name:   name,
@@ -711,7 +806,7 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 		e := pending[i]
 		if v, ok := ig.cache[e.key]; ok {
 			if !v {
-				addEntry(e.dirIdx, e.name, e.isDir)
+				addEntry(e.dirIdx, e.name, e.key.path, e.isDir)
 			}
 			continue
 		}
@@ -739,7 +834,7 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 		top := dirTop[e.dirIdx]
 		if top == "" {
 			if !dirFallbacks[e.dirIdx] && !ig.fallback.matchElement(e.name) {
-				addEntry(e.dirIdx, e.name, e.isDir)
+				addEntry(e.dirIdx, e.name, e.key.path, e.isDir)
 			}
 			continue
 		}
@@ -751,6 +846,9 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 
 	for top, idxs := range ask {
 		for start := 0; start < len(idxs); start += gitBatchChunk {
+			if ctx.Err() != nil {
+				return listings
+			}
 			end := min(start+gitBatchChunk, len(idxs))
 			chunk := idxs[start:end]
 			items := make([]cacheKey, len(chunk))
@@ -758,22 +856,8 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 				items[j] = pending[idx].key
 			}
 			gen := ig.gen.Load()
-			results := ig.checkIgnore(top, items)
-			if len(results) > 0 {
-				if ig.beforeCache != nil {
-					ig.beforeCache()
-				}
-				ig.mu.Lock()
-				if ig.gen.Load() == gen {
-					if len(ig.cache)+len(results) > ignoreCacheMax {
-						ig.cache = map[cacheKey]bool{}
-					}
-					for k, v := range results {
-						ig.cache[k] = v
-					}
-				}
-				ig.mu.Unlock()
-			}
+			results := ig.checkIgnoreCtx(ctx, top, items)
+			ig.cacheResults(gen, results)
 			for _, idx := range chunk {
 				e := pending[idx]
 				ignored, ok := results[e.key]
@@ -781,7 +865,7 @@ func (ig *Ignore) scanDirsGit(dirs []dirRoot) []dirListing {
 					ignored = dirFallbacks[e.dirIdx] || ig.fallback.matchElement(e.name)
 				}
 				if !ignored {
-					addEntry(e.dirIdx, e.name, e.isDir)
+					addEntry(e.dirIdx, e.name, e.key.path, e.isDir)
 				}
 			}
 		}
@@ -940,6 +1024,10 @@ func (ig *Ignore) classify(root, absRoot string, paths []string, isDirs []bool, 
 			out[i] = true
 			continue
 		}
+		if ig.o.Extra != nil && ig.o.Extra.Ignore(clean, isDirAt(isDirs, i)) {
+			out[i] = true
+			continue
+		}
 		if ig.git == "" {
 			out[i] = ig.fallback.matchPath(patPath)
 			continue
@@ -992,41 +1080,69 @@ func (ig *Ignore) resolveTops(needTop []int, keys []cacheKey, patPaths []string,
 	return ask
 }
 
-// askGitBatch asks git check-ignore once per work tree, caches its
-// answers if Reset did not run concurrently, and records for each
+func (ig *Ignore) cacheResults(gen uint64, results map[cacheKey]bool) {
+	if len(results) == 0 {
+		return
+	}
+	if ig.beforeCache != nil {
+		ig.beforeCache()
+	}
+	ig.mu.Lock()
+	if ig.gen.Load() == gen {
+		if len(results) > ignoreCacheMax {
+			// Single batch exceeds total budget; keep bounded entries only.
+			ig.cache = make(map[cacheKey]bool, ignoreCacheMax)
+			n := 0
+			for k, v := range results {
+				if n >= ignoreCacheMax {
+					break
+				}
+				ig.cache[k] = v
+				n++
+			}
+		} else {
+			if len(ig.cache)+len(results) > ignoreCacheMax {
+				ig.cache = map[cacheKey]bool{}
+			}
+			for k, v := range results {
+				ig.cache[k] = v
+			}
+		}
+	}
+	ig.mu.Unlock()
+}
+
+// askGitBatch asks git check-ignore in bounded chunks per work tree, caches
+// its answers if Reset did not run concurrently, and records for each
 // queued path whether it is left out; where git cannot say, fallback
 // answers.
 func (ig *Ignore) askGitBatch(ask map[string][]int, keys []cacheKey, out []bool, fallback func(int) bool, siblings bool, root, absRoot string) {
-	for top, idx := range ask {
-		items := make([]cacheKey, 0, len(idx))
-		for _, i := range idx {
-			items = append(items, keys[i])
-		}
-		gen := ig.gen.Load()
-		if siblings {
-			items = append(items, ig.uncachedSiblings(root, absRoot, items)...)
-		}
-		results := ig.checkIgnore(top, items)
-		if len(results) > 0 {
-			if ig.beforeCache != nil {
-				ig.beforeCache()
+	for top, idxs := range ask {
+		for start := 0; start < len(idxs); start += gitBatchChunk {
+			end := min(start+gitBatchChunk, len(idxs))
+			chunk := idxs[start:end]
+			items := make([]cacheKey, 0, len(chunk))
+			for _, i := range chunk {
+				items = append(items, keys[i])
 			}
-			ig.mu.Lock()
-			if ig.gen.Load() == gen {
-				if len(ig.cache) > ignoreCacheMax {
-					ig.cache = map[cacheKey]bool{}
-				}
-				for k, v := range results {
-					ig.cache[k] = v
+			gen := ig.gen.Load()
+			if siblings {
+				sibs := ig.uncachedSiblings(root, absRoot, items)
+				if rem := gitBatchChunk - len(items); rem > 0 {
+					if len(sibs) > rem {
+						sibs = sibs[:rem]
+					}
+					items = append(items, sibs...)
 				}
 			}
-			ig.mu.Unlock()
-		}
-		for _, i := range idx {
-			if v, ok := results[keys[i]]; ok {
-				out[i] = v
-			} else {
-				out[i] = fallback(i)
+			results := ig.checkIgnore(top, items)
+			ig.cacheResults(gen, results)
+			for _, i := range chunk {
+				if v, ok := results[keys[i]]; ok {
+					out[i] = v
+				} else {
+					out[i] = fallback(i)
+				}
 			}
 		}
 	}
@@ -1035,7 +1151,11 @@ func (ig *Ignore) askGitBatch(ask map[string][]int, keys []cacheKey, out []bool,
 // fixedBelow reports whether the patterns or the directories leave out
 // absP (under optional root/absRoot).
 func (ig *Ignore) fixedBelow(root, absRoot, absP string) bool {
-	patPath, below := matchPath(root, absP)
+	matchRoot := root
+	if absRoot != "" {
+		matchRoot = absRoot
+	}
+	patPath, below := matchPath(matchRoot, absP)
 	if ig.patterns.matchPath(patPath) {
 		return true
 	}
@@ -1143,18 +1263,77 @@ func (ig *Ignore) top(dir string) string {
 	return top
 }
 
+// ignoredDirsBatch evaluates a batch of candidate directories (each with
+// isDir=true) below their respective watched roots, running git check-ignore
+// in work-tree batches rather than once per parent directory.
+func (ig *Ignore) ignoredDirsBatch(rootFor func(string) string, dirs []string) []bool {
+	out := make([]bool, len(dirs))
+	if ig == nil || len(dirs) == 0 {
+		return out
+	}
+	if !ig.usesGit() {
+		for i, d := range dirs {
+			if d != "" {
+				out[i] = ig.matchNoGitBelow(rootFor(d), d)
+			}
+		}
+		return out
+	}
+	byRoot := map[string][]int{}
+	for i, d := range dirs {
+		if d == "" {
+			continue
+		}
+		r := rootFor(d)
+		byRoot[r] = append(byRoot[r], i)
+	}
+	for r, idxs := range byRoot {
+		subPaths := make([]string, len(idxs))
+		isDirs := make([]bool, len(idxs))
+		for j, idx := range idxs {
+			subPaths[j] = dirs[idx]
+			isDirs[j] = true
+		}
+		res := ig.filter(r, subPaths, isDirs, false)
+		for j, idx := range idxs {
+			out[idx] = res[j]
+		}
+	}
+	return out
+}
+
 // checkIgnore asks git which of items it ignores, by their names
 // relative to top, which survive symbolic links in top's own path.
 // The returned map contains an entry for every item git answered (true
 // if ignored, false if not); items omitted could not be answered by git.
 func (ig *Ignore) checkIgnore(top string, items []cacheKey) map[cacheKey]bool {
+	return ig.checkIgnoreCtx(context.Background(), top, items)
+}
+
+func (ig *Ignore) checkIgnoreCtx(ctx context.Context, top string, items []cacheKey) map[cacheKey]bool {
+	if ctx.Err() != nil {
+		return nil
+	}
 	bySpec := make(map[string][]cacheKey, len(items))
 	specs := make([]string, 0, len(items))
+	topHasSep := strings.HasSuffix(top, string(filepath.Separator))
 	for _, item := range items {
-		target := absClean(item.path)
-		rel, err := filepath.Rel(top, target)
-		if err != nil {
-			continue
+		var rel string
+		if within(top, item.path) {
+			if item.path == top {
+				rel = "."
+			} else if topHasSep {
+				rel = item.path[len(top):]
+			} else {
+				rel = item.path[len(top)+1:]
+			}
+		} else {
+			target := absClean(item.path)
+			var err error
+			rel, err = filepath.Rel(top, target)
+			if err != nil {
+				continue
+			}
 		}
 		rel = filepath.ToSlash(rel)
 		if rel == ".." || strings.HasPrefix(rel, "../") {
@@ -1177,11 +1356,14 @@ func (ig *Ignore) checkIgnore(top string, items []cacheKey) map[cacheKey]bool {
 		return nil
 	}
 
-	out, exitCode, err := ig.runCheckIgnore(top, specs)
+	out, exitCode, err := ig.runCheckIgnoreCtx(ctx, top, specs)
 	if err == nil {
 		results := make(map[cacheKey]bool, len(items))
 		ig.recordIgnored(specs, out, bySpec, results)
 		return results
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	if exitCode != 128 {
 		ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
@@ -1194,21 +1376,29 @@ func (ig *Ignore) checkIgnore(top string, items []cacheKey) map[cacheKey]bool {
 	// Exit 128 may mean the whole repository is unusable, or only one bad
 	// pathspec (e.g. beyond a symlink) poisoned the batch. Probe "." first
 	// so a broken repo fails in one extra call instead of bisecting all.
-	if _, _, probeErr := ig.runCheckIgnore(top, []string{"."}); probeErr != nil {
-		ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
+	if _, _, probeErr := ig.runCheckIgnoreCtx(ctx, top, []string{"."}); probeErr != nil {
+		if ctx.Err() == nil {
+			ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
+		}
 		return nil
 	}
 	results := make(map[cacheKey]bool, len(items))
 	mid := len(specs) / 2
-	ig.checkIgnoreBisect(top, specs[:mid], bySpec, results)
-	ig.checkIgnoreBisect(top, specs[mid:], bySpec, results)
+	ig.checkIgnoreBisectCtx(ctx, top, specs[:mid], bySpec, results)
+	ig.checkIgnoreBisectCtx(ctx, top, specs[mid:], bySpec, results)
 	return results
 }
 
-func (ig *Ignore) checkIgnoreBisect(top string, specs []string, bySpec map[string][]cacheKey, results map[cacheKey]bool) {
-	out, exitCode, err := ig.runCheckIgnore(top, specs)
+func (ig *Ignore) checkIgnoreBisectCtx(ctx context.Context, top string, specs []string, bySpec map[string][]cacheKey, results map[cacheKey]bool) {
+	if ctx.Err() != nil {
+		return
+	}
+	out, exitCode, err := ig.runCheckIgnoreCtx(ctx, top, specs)
 	if err == nil {
 		ig.recordIgnored(specs, out, bySpec, results)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	if exitCode != 128 {
@@ -1220,11 +1410,11 @@ func (ig *Ignore) checkIgnoreBisect(top string, specs []string, bySpec map[strin
 		return
 	}
 	mid := len(specs) / 2
-	ig.checkIgnoreBisect(top, specs[:mid], bySpec, results)
-	ig.checkIgnoreBisect(top, specs[mid:], bySpec, results)
+	ig.checkIgnoreBisectCtx(ctx, top, specs[:mid], bySpec, results)
+	ig.checkIgnoreBisectCtx(ctx, top, specs[mid:], bySpec, results)
 }
 
-func (ig *Ignore) runCheckIgnore(top string, specs []string) (out []byte, exitCode int, err error) {
+func (ig *Ignore) runCheckIgnoreCtx(ctx context.Context, top string, specs []string) (out []byte, exitCode int, err error) {
 	total := 0
 	for _, spec := range specs {
 		total += len(spec) + 1
@@ -1235,9 +1425,10 @@ func (ig *Ignore) runCheckIgnore(top string, specs []string) (out []byte, exitCo
 		in.WriteString(spec)
 		in.WriteByte(0)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, ig.git, "-C", top, "check-ignore", "--stdin", "-z")
+	cmd := exec.CommandContext(runCtx, ig.git, "-C", top, "check-ignore", "--stdin", "-z")
+	configureGitCmd(cmd)
 	cmd.Stdin = &in
 	out, err = cmd.Output()
 	if err != nil {

@@ -89,7 +89,7 @@ func testOptions(t *testing.T, poll bool) Options {
 	return Options{
 		NoNotify: poll,
 		Poll:     40 * time.Millisecond,
-		Rescan:   time.Minute,
+		Sweep:    time.Minute,
 		Logf:     t.Logf,
 		Tracef:   t.Logf,
 	}
@@ -100,6 +100,7 @@ func start(t *testing.T, w *Watcher) <-chan Batch {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := make(chan Batch)
+	ready := w.Ready()
 	done := make(chan struct{})
 	go func() {
 		w.Run(ctx, out)
@@ -109,7 +110,10 @@ func start(t *testing.T, w *Watcher) <-chan Batch {
 		cancel()
 		<-done
 	})
-	<-w.Ready()
+	select {
+	case <-ready:
+	case <-done:
+	}
 	w.waitBG()
 	return out
 }

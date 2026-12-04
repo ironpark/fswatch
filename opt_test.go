@@ -26,7 +26,7 @@ func TestReadRegularEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := readRegular(f, 0)
+	got, err := readRegular(f, 0, 0)
 	f.Close()
 	if err != nil || len(got) != 0 || got == nil {
 		t.Fatalf("readRegular(empty, 0) = (%#v, %v), want empty non-nil slice, nil", got, err)
@@ -44,7 +44,7 @@ func TestReadRegularEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := readRegular(f, hint)
+		got, err := readRegular(f, hint, 0)
 		f.Close()
 		if err != nil {
 			t.Fatalf("readRegular(hint=%d): %v", hint, err)

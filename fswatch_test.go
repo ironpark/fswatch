@@ -347,7 +347,7 @@ func TestTruncatedSave(t *testing.T) {
 	touch(t, path, src)
 	w := New(Options{NoNotify: true, Content: commentBlind, Steady: 2 * time.Second})
 	w.Add(path)
-	w.bg.Wait() // the fingerprint is taken
+	w.waitBG() // the fingerprint is taken
 
 	touch(t, path, "")
 	done := make(chan error, 1)
@@ -830,7 +830,7 @@ func TestReadyLifecycleAndStartupChange(t *testing.T) {
 	touch(t, a, "one")
 
 	o := testOptions(t, false)
-	o.Rescan = -1 // disabled so startup scan must catch pre-Run change
+	o.Sweep = Disabled // disabled so startup scan must catch pre-Run change
 	w := New(o)
 	w.Add(dir)
 
@@ -901,7 +901,7 @@ func TestNegativeSettleAndRescan(t *testing.T) {
 	src := newFakeSource()
 	w := New(Options{
 		Settle: -1,
-		Rescan: -1,
+		Sweep:  Disabled,
 		Poll:   30 * time.Millisecond,
 	})
 	withFake(w, src)
@@ -1067,7 +1067,7 @@ func TestFIFONoHang(t *testing.T) {
 	}
 
 	// Direct readFile check: O_NONBLOCK + Fstat rejects non-regular files immediately.
-	if _, err := readFile(fifo); !errors.Is(err, errNotRegular) {
+	if _, err := readFile(fifo, 0); !errors.Is(err, errNotRegular) {
 		t.Fatalf("readFile(fifo) err = %v, want errNotRegular", err)
 	}
 
@@ -1286,7 +1286,7 @@ func TestFileDirTransitionsAndSettledSafety(t *testing.T) {
 		}
 
 		got = mustSync(t, w).Changes
-		want = []Event{ev(Write, item), ev(Remove, child)}
+		want = []Event{ev(Create, item), ev(Remove, child)}
 		if !slices.Equal(got, want) {
 			t.Fatalf("dir->file = %v, want %v", got, want)
 		}
@@ -1641,7 +1641,7 @@ func TestIdleSyncCancelDuringSteadyAndConcurrentAddShape(t *testing.T) {
 		dir := t.TempDir()
 		a := filepath.Join(dir, "a")
 		touch(t, a, "one")
-		w := New(Options{NoNotify: true, Steady: 5 * time.Second})
+		w := New(Options{NoNotify: true, Steady: 300 * time.Millisecond})
 		w.Add(a)
 
 		touch(t, a, "")
@@ -1671,7 +1671,7 @@ func TestIdleSyncCancelDuringSteadyAndConcurrentAddShape(t *testing.T) {
 		src := newFakeSource()
 		inFull := make(chan struct{})
 		releaseFull := make(chan struct{})
-		w := New(Options{Settle: -1, Rescan: -1, Poll: time.Hour, Steady: -1})
+		w := New(Options{Settle: Disabled, Sweep: Disabled, Poll: time.Hour, Steady: Disabled})
 		withFake(w, src)
 		w.onFull = func() {
 			close(inFull)
@@ -1765,7 +1765,7 @@ func TestExternalIgnoreResetWakesWatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := newFakeSource()
-	w := New(Options{Recursive: true, Ignore: ig, Rescan: -1, Settle: -1, Steady: -1})
+	w := New(Options{Recursive: true, Ignore: ig, Sweep: Disabled, Settle: Disabled, Steady: Disabled})
 	withFake(w, src)
 	w.Add(filepath.Join(root, "sub"))
 	out := start(t, w)
@@ -1816,7 +1816,7 @@ func TestSyncMidFlightCancellations(t *testing.T) {
 		src := newFakeSource()
 		inFull := make(chan struct{})
 		releaseFull := make(chan struct{})
-		w := New(Options{Settle: -1, Rescan: -1})
+		w := New(Options{Settle: Disabled, Sweep: Disabled})
 		withFake(w, src)
 		w.onFull = func() {
 			close(inFull)
@@ -1884,7 +1884,7 @@ func TestWatcherIgnoredAncestorRoot(t *testing.T) {
 		o.Recursive = true
 		o.Ignore = DefaultIgnore()
 		if !poll {
-			o.Rescan = -1
+			o.Sweep = Disabled
 		}
 		w := New(o)
 		w.Add(pkg)
@@ -1919,7 +1919,7 @@ func TestWatcherSymlinkRootNotifications(t *testing.T) {
 
 	o := testOptions(t, false)
 	o.Recursive = true
-	o.Rescan = -1 // must wake purely from OS notifications
+	o.Sweep = Disabled // must wake purely from OS notifications
 	w := New(o)
 	w.Add(linkDir)
 	out := start(t, w)
@@ -1969,7 +1969,7 @@ func TestWatcherParentWatcherSeparation(t *testing.T) {
 		fakeSource: newFakeSource(),
 		calls:      make(chan parentWatchCall, 16),
 	}
-	w := New(Options{Recursive: true, Settle: -1, Rescan: -1})
+	w := New(Options{Recursive: true, Settle: Disabled, Sweep: Disabled})
 	w.newSource = func(bool, func(string) bool) (source, error) { return src, nil }
 	w.Add(sub, bFile)
 	_ = start(t, w)

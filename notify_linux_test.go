@@ -3,6 +3,7 @@ package fswatch
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -289,7 +290,64 @@ func TestInotifyParseEventsTruncated(t *testing.T) {
 	}
 }
 
+func TestInotifyBelowDotDotAndRootRecovery(t *testing.T) {
+	s, _ := newMockInotify(false, nil)
+	if s.below(map[string]bool{".": true}, "../newdir") {
+		t.Fatal(`below({"."}, "../newdir") = true, want false`)
+	}
+	if !s.below(map[string]bool{".": true}, "a/b") {
+		t.Fatal(`below({"."}, "a/b") = false, want true`)
+	}
+
+	// Non-recursive root replacement re-adds the root watch on IN_CREATE|IN_ISDIR.
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	mkdir(t, root)
+	if err := s.watchWithParents([]string{root}, []string{base}); err != nil {
+		t.Fatal(err)
+	}
+	rootWD := s.dirs[root]
+	parentWD := s.dirs[base]
+	s.event(rootWD, syscall.IN_DELETE_SELF, "")
+	if _, ok := s.dirs[root]; ok {
+		t.Fatal("root still in dirs after IN_DELETE_SELF")
+	}
+	s.event(parentWD, syscall.IN_CREATE|syscall.IN_ISDIR, "root")
+	if _, ok := s.dirs[root]; !ok {
+		t.Fatal("non-recursive root watch was not re-attached after recreation")
+	}
+
+	// Tree mode root deletion fails the source (ErrUnwatched).
+	ts, _ := newMockInotify(true, nil)
+	if err := ts.watchTrees([]string{root}, 100); err != nil {
+		t.Fatal(err)
+	}
+	ts.event(ts.dirs[root], syscall.IN_DELETE_SELF, "")
+	if _, _, err := ts.take(); err == nil {
+		t.Fatal("Tree root IN_DELETE_SELF did not fail source")
+	}
+
+	// Level-batched skip calls skipBatch once per BFS level instead of per child.
+	batchRoot := t.TempDir()
+	for i := range 5 {
+		mkdir(t, filepath.Join(batchRoot, fmt.Sprintf("d%d", i)))
+	}
+	bs, _ := newMockInotify(true, nil)
+	var batchCalls int
+	bs.setSkipBatch(func(dirs []string) []bool {
+		batchCalls++
+		return make([]bool, len(dirs))
+	})
+	if err := bs.watchTrees([]string{batchRoot}, 100); err != nil {
+		t.Fatal(err)
+	}
+	if batchCalls != 1 {
+		t.Fatalf("skipBatch called %d times for 1 level of 5 dirs, want 1", batchCalls)
+	}
+}
+
 func TestInotifyWatchWithParentsSiblingIsolation(t *testing.T) {
+
 	base := t.TempDir()
 	target := filepath.Join(base, "target")
 	mkdir(t, target)

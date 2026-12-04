@@ -38,17 +38,18 @@ func initGitRepo(t *testing.T, dir string) {
 
 func checkIgnore(t *testing.T, ig *Ignore, root string, cases []ignoreCase) {
 	t.Helper()
-	paths := make([]string, len(cases))
+	paths := make([]IgnorePath, len(cases))
 	for i, c := range cases {
-		paths[i] = filepath.Join(root, filepath.FromSlash(c.path))
+		p := filepath.Join(root, filepath.FromSlash(c.path))
+		paths[i] = IgnorePath{Path: p, IsDir: isDir(p)}
 	}
-	got := ig.IgnoredAll(paths)
+	got := ig.IgnoreAll(paths)
 	for i, c := range cases {
 		if got[i] != c.want {
 			t.Errorf("%s: ignored = %v, want %v", c.path, got[i], c.want)
 		}
 		// One at a time, from the cache, the same.
-		if one := ig.Ignore(paths[i], false); one != c.want {
+		if one := ig.Ignore(paths[i].Path, paths[i].IsDir); one != c.want {
 			t.Errorf("%s alone: ignored = %v, want %v", c.path, one, c.want)
 		}
 	}
@@ -81,7 +82,7 @@ func TestIgnorePatterns(t *testing.T) {
 	// DefaultPatterns returns a fresh slice that cannot mutate DefaultIgnore.
 	pats := DefaultPatterns()
 	pats[0] = "main.go"
-	if DefaultIgnore().Ignored("main.go") {
+	if DefaultIgnore().Ignore("main.go", false) {
 		t.Error("mutating DefaultPatterns affected DefaultIgnore")
 	}
 }
@@ -92,6 +93,12 @@ func TestIgnoreInvalidPattern(t *testing.T) {
 	}
 	if _, err := NewIgnore(IgnoreOptions{Fallback: []string{"[unclosed"}}); err == nil {
 		t.Fatal("expected error for invalid Fallback pattern")
+	}
+	if _, err := NewIgnore(IgnoreOptions{Patterns: []string{"build/out"}}); err == nil {
+		t.Fatal("expected error for slash in Pattern")
+	}
+	if _, err := NewIgnore(IgnoreOptions{Fallback: []string{"/dist"}}); err == nil {
+		t.Fatal("expected error for slash in Fallback")
 	}
 }
 
@@ -126,19 +133,19 @@ func TestIgnoreGit(t *testing.T) {
 
 	// Relative paths resolve against CWD and find the enclosing git work tree.
 	t.Chdir(filepath.Join(root, "a"))
-	if !ig.Ignored("trace.log") {
+	if !ig.Ignore("trace.log", false) {
 		t.Error("relative path trace.log in subdir was not git-ignored")
 	}
-	if ig.Ignored("a.go") {
+	if ig.Ignore("a.go", false) {
 		t.Error("relative path a.go was wrongly ignored")
 	}
-	if !ig.Ignored(filepath.Join("local", "x.go")) {
+	if !ig.Ignore(filepath.Join("local", "x.go"), false) {
 		t.Error("relative path local/x.go was not ignored by nested .gitignore")
 	}
 
 	// A changed .gitignore counts once the answers are reset.
 	mkfiles(t, root, map[string]string{".gitignore": "*.log\n"})
-	if !ig.Ignored(filepath.Join(root, "generated", "g.go")) {
+	if !ig.Ignore(filepath.Join(root, "generated", "g.go"), false) {
 		t.Error("the cached answer was not kept until Reset")
 	}
 	ig.Reset()
@@ -276,7 +283,7 @@ func TestIgnoreResetGenerationRaceGuard(t *testing.T) {
 					_ = ig.Ignore(filepath.Join(root, "a.log"), false)
 					_ = ig.ignoreBelow(root, filepath.Join(root, "generated"), true)
 					_ = ig.ignoredEntries(root, root, []string{"a.log", "main.go", "generated"}, []bool{false, false, true})
-					_ = ig.IgnoredAll([]string{filepath.Join(root, "a.log"), filepath.Join(root, "main.go")})
+					_ = ig.IgnoreAll([]IgnorePath{{Path: filepath.Join(root, "a.log")}, {Path: filepath.Join(root, "main.go")}})
 				}
 			}()
 		}
@@ -305,7 +312,12 @@ func TestIgnoreByNameCollisionAndBatchResilience(t *testing.T) {
 
 		absLog := filepath.Join(root, "debug.log")
 		absMain := filepath.Join(root, "main.go")
-		got := ig.IgnoredAll([]string{"debug.log", absLog, "main.go", absMain})
+		got := ig.IgnoreAll([]IgnorePath{
+			{Path: "debug.log"},
+			{Path: absLog},
+			{Path: "main.go"},
+			{Path: absMain},
+		})
 		want := []bool{true, true, false, false}
 		if !slices.Equal(got, want) {
 			t.Fatalf("IgnoredAll mixed rel/abs = %v, want %v", got, want)
@@ -408,10 +420,10 @@ func TestIgnoreByNameCollisionAndBatchResilience(t *testing.T) {
 		})
 
 		// Path through symlink stops in top() and uses fallback without poisoning git.
-		if ig.Ignored(filepath.Join(extlink, "a.log")) {
+		if ig.Ignore(filepath.Join(extlink, "a.log"), false) {
 			t.Error("path beyond symlink to outside dir should use fallback (not repo *.log)")
 		}
-		if !ig.Ignored(filepath.Join(extlink, "sub", "node_modules", "x.js")) {
+		if !ig.Ignore(filepath.Join(extlink, "sub", "node_modules", "x.js"), false) {
 			t.Error("path beyond symlink did not match Fallback rule")
 		}
 
@@ -462,10 +474,10 @@ func TestIgnoreByNameCollisionAndBatchResilience(t *testing.T) {
 				logs = append(logs, fmt.Sprintf(format, args...))
 			},
 		})
-		got := ig.IgnoredAll([]string{
-			filepath.Join(root, "a.go"),
-			filepath.Join(root, "b.go"),
-			filepath.Join(root, "node_modules", "x.js"),
+		got := ig.IgnoreAll([]IgnorePath{
+			{Path: filepath.Join(root, "a.go")},
+			{Path: filepath.Join(root, "b.go")},
+			{Path: filepath.Join(root, "node_modules", "x.js")},
 		})
 		want := []bool{false, false, true}
 		if !slices.Equal(got, want) {
@@ -485,28 +497,28 @@ func TestIgnoreRelAbsNormalization(t *testing.T) {
 		// Relative Dirs resolved against CWD at NewIgnore time, surviving Chdir.
 		t.Chdir(dirA)
 		igRel := mustNewIgnore(t, IgnoreOptions{Dirs: []string{"build"}})
-		if !igRel.Ignored("build/app") {
+		if !igRel.Ignore("build/app", false) {
 			t.Error("relative path build/app in dirA was not ignored")
 		}
-		if !igRel.Ignored(filepath.Join(dirA, "build", "app")) {
+		if !igRel.Ignore(filepath.Join(dirA, "build", "app"), false) {
 			t.Error("abs path dirA/build/app was not ignored")
 		}
 
 		t.Chdir(dirB)
-		if igRel.Ignored("build/app") {
+		if igRel.Ignore("build/app", false) {
 			t.Error("relative path build/app in dirB wrongly matched dirA's build")
 		}
-		if !igRel.Ignored(filepath.Join(dirA, "build", "app")) {
+		if !igRel.Ignore(filepath.Join(dirA, "build", "app"), false) {
 			t.Error("abs path dirA/build/app stopped matching after Chdir to dirB")
 		}
 
 		// Absolute Dirs matched by relative paths (Add(".") + Dirs: ["/abs/build"]).
 		igAbs := mustNewIgnore(t, IgnoreOptions{Dirs: []string{filepath.Join(dirA, "build")}})
 		t.Chdir(dirA)
-		if !igAbs.Ignored("build/app") {
+		if !igAbs.Ignore("build/app", false) {
 			t.Error("relative path build/app did not match absolute Dirs")
 		}
-		if igAbs.Ignored("src/main.go") {
+		if igAbs.Ignore("src/main.go", false) {
 			t.Error("src/main.go wrongly matched build Dirs")
 		}
 	})
@@ -528,20 +540,20 @@ func TestIgnoreRelAbsNormalization(t *testing.T) {
 		})
 
 		t.Chdir(repoA)
-		if !ig.Ignored("a.log") {
+		if !ig.Ignore("a.log", false) {
 			t.Fatal("a.log in repoA was not ignored")
 		}
 
 		t.Chdir(repoB)
-		if ig.Ignored("a.log") {
+		if ig.Ignore("a.log", false) {
 			t.Fatal("a.log in repoB hit stale relative cache/top from repoA")
 		}
 
 		t.Chdir(nonRepo)
-		if ig.Ignored("a.log") {
+		if ig.Ignore("a.log", false) {
 			t.Fatal("a.log outside git repo hit stale relative cache/top")
 		}
-		if !ig.Ignored("node_modules/x.js") {
+		if !ig.Ignore("node_modules/x.js", false) {
 			t.Fatal("fallback did not apply outside git repo after Chdir")
 		}
 
@@ -570,10 +582,10 @@ func TestIgnoreFastPathNoGit(t *testing.T) {
 	if !ig.Ignore("/a/b/main.go~", false) {
 		t.Fatal("/a/b/main.go~ not ignored")
 	}
-	if !ig.Ignored("/a/node_modules/pkg") {
+	if !ig.Ignore("/a/node_modules/pkg", false) {
 		t.Fatal("node_modules not ignored")
 	}
-	if ig.Ignore("", false) || ig.Ignored("") {
+	if ig.Ignore("", false) || ig.Ignore("", true) {
 		t.Fatal("empty path should not be ignored")
 	}
 	ig.mu.Lock()
@@ -587,7 +599,7 @@ func TestIgnoreFastPathNoGit(t *testing.T) {
 		p := filepath.FromSlash("/a/b/main.go")
 		allocs := testing.AllocsPerRun(100, func() {
 			_ = ig.Ignore(p, false)
-			_ = ig.Ignored(p)
+			_ = ig.Ignore(p, true)
 			_ = ig.ignoreBelow(root, p, false)
 		})
 		if allocs > 0 {
@@ -841,7 +853,7 @@ func TestIgnoreGitFailureLogs(t *testing.T) {
 		},
 	})
 	ig.git = filepath.Join(root, "nonexistent-git-binary")
-	if !ig.Ignored(filepath.Join(root, "node_modules", "x.js")) {
+	if !ig.Ignore(filepath.Join(root, "node_modules", "x.js"), false) {
 		t.Fatal("fallback rule did not apply after git failure")
 	}
 	mu.Lock()
@@ -863,8 +875,11 @@ func TestIgnoreOutsideWorkTree(t *testing.T) {
 
 func TestIgnoreNil(t *testing.T) {
 	var ig *Ignore
-	if ig.Ignore("/x/.git/HEAD", true) || ig.Ignored("/x/.git/HEAD") {
+	if ig.Ignore("/x/.git/HEAD", true) || ig.Ignore("/x/.git/HEAD", false) {
 		t.Error("nil Ignore ignored a path")
+	}
+	if got := ig.IgnoreAll([]IgnorePath{{Path: "/x/.git/HEAD", IsDir: false}}); !slices.Equal(got, []bool{false}) {
+		t.Errorf("nil Ignore IgnoreAll = %v, want [false]", got)
 	}
 	if ig.ignoreBelow("/x", "/x/.git/HEAD", true) {
 		t.Error("nil Ignore ignoreBelow ignored a path")

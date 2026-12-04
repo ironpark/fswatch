@@ -17,6 +17,7 @@ func runTree(t *testing.T, tree *Tree) <-chan TreeBatch {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := make(chan TreeBatch, 16)
+	ready := tree.Ready()
 	done := make(chan error, 1)
 	go func() { done <- tree.Run(ctx, out) }()
 	t.Cleanup(func() {
@@ -25,7 +26,11 @@ func runTree(t *testing.T, tree *Tree) <-chan TreeBatch {
 			t.Errorf("Run: %v", err)
 		}
 	})
-	<-tree.Ready()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("Run exited before ready: %v", err)
+	}
 	return out
 }
 
@@ -70,9 +75,19 @@ func treeQuiet(t *testing.T, out <-chan TreeBatch) {
 	}
 }
 
+func requireNativeTreeNotify(t *testing.T) {
+	t.Helper()
+	switch runtime.GOOS {
+	case "darwin", "linux", "windows":
+	default:
+		t.Skipf("native tree notifications are not supported on %s (ErrUnwatched by contract)", runtime.GOOS)
+	}
+}
+
 // A change deep in a tree is told as a change below its root; one below
 // an ignored directory is not; and Set moves the watch.
 func TestTreeTellsOfChangesBelow(t *testing.T) {
+	requireNativeTreeNotify(t)
 	a, b := t.TempDir(), t.TempDir()
 	mkfiles(t, a, map[string]string{"src/deep/x.go": "x", "node_modules/m/i.js": "i"})
 	mkfiles(t, b, map[string]string{"y.go": "y"})
@@ -146,6 +161,7 @@ func TestTreePastItsDirectoriesIsUnwatched(t *testing.T) {
 // What a Tree costs does not grow with the files below it: it keeps no
 // path, so a tree of many files starts as fast as one of few.
 func TestTreeKeepsNoPath(t *testing.T) {
+	requireNativeTreeNotify(t)
 	root := t.TempDir()
 	files := map[string]string{}
 	for i := range 2000 {

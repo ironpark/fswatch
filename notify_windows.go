@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -31,9 +32,30 @@ const rdcwBufSize = 64 << 10
 const errorDirectory syscall.Errno = 267
 
 var (
-	_ source     = (*rdcw)(nil)
-	_ treeSource = (*rdcw)(nil)
+	_ source         = (*rdcw)(nil)
+	_ treeSource     = (*rdcw)(nil)
+	_ parentWatcher  = (*rdcw)(nil)
+	_ treeRootSource = (*rdcw)(nil)
 )
+
+// winLongPath adds the Windows extended-length prefix (\\?\ or \\?\UNC\) when
+// path approaches MAX_PATH so syscall.CreateFile matches os.Stat/os.Open.
+func winLongPath(path string) string {
+	if len(path) < 248 || strings.HasPrefix(path, `\\?\`) {
+		return path
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	if len(abs) < 248 || strings.HasPrefix(abs, `\\?\`) {
+		return path
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + abs[2:]
+	}
+	return `\\?\` + abs
+}
 
 // rdcwDir is one root being read. The kernel writes into buf and ov while
 // a read is pending, so a dir stays referenced, in rdcw.dirs, until its
@@ -43,13 +65,15 @@ type rdcwDir struct {
 	ov      syscall.Overlapped
 	path    string
 	h       syscall.Handle
+	subtree bool // true to watch subdirectories recursively
 	pending bool // a read is issued and has not completed
 	dropped bool // to be closed when its read completes
 }
 
 type rdcw struct {
 	queue
-	port syscall.Handle
+	port      syscall.Handle
+	recursive bool
 
 	mu         sync.Mutex
 	dirs       map[*syscall.Overlapped]*rdcwDir
@@ -68,7 +92,20 @@ var (
 	procCreateIoCompletionPort     = kernel32.NewProc("CreateIoCompletionPort")
 	procGetQueuedCompletionStatus  = kernel32.NewProc("GetQueuedCompletionStatus")
 	procPostQueuedCompletionStatus = kernel32.NewProc("PostQueuedCompletionStatus")
+	procGetOverlappedResult        = kernel32.NewProc("GetOverlappedResult")
 )
+
+func getOverlappedResult(h syscall.Handle, ov *syscall.Overlapped, n *uint32, wait bool) error {
+	var b uintptr
+	if wait {
+		b = 1
+	}
+	r, _, err := procGetOverlappedResult.Call(uintptr(h), uintptr(unsafe.Pointer(ov)), uintptr(unsafe.Pointer(n)), b)
+	if r == 0 {
+		return err
+	}
+	return nil
+}
 
 func createIoCompletionPort(file, port syscall.Handle, key uintptr, threads uint32) (syscall.Handle, error) {
 	r, _, err := procCreateIoCompletionPort.Call(uintptr(file), uintptr(port), key, uintptr(threads))
@@ -95,25 +132,33 @@ func postQueuedCompletionStatus(port syscall.Handle, n uint32, key uintptr, ov *
 	return nil
 }
 
-func newSource(bool, func(string) bool) (source, error) {
+func newSource(recursive bool, _ func(string) bool) (source, error) {
 	port, err := createIoCompletionPort(syscall.InvalidHandle, 0, 0, 1)
 	if err != nil {
 		return nil, fmt.Errorf("CreateIoCompletionPort: %w", err)
 	}
 	s := &rdcw{
-		queue:  newQueue(),
-		port:   port,
-		dirs:   map[*syscall.Overlapped]*rdcwDir{},
-		roots:  map[string]*rdcwDir{},
-		closed: make(chan struct{}),
-		done:   make(chan struct{}),
+		queue:     newQueue(),
+		port:      port,
+		recursive: recursive,
+		dirs:      map[*syscall.Overlapped]*rdcwDir{},
+		roots:     map[string]*rdcwDir{},
+		closed:    make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	go s.loop()
 	return s, nil
 }
 
+func (s *rdcw) watchesSubtrees() bool             { return s.recursive }
+func (s *rdcw) watchesExistingRootDeletion() bool { return false }
+
 func (s *rdcw) watch(dirs []string) error {
-	return s.watchRoots(dirs, false)
+	return s.watchRoots(dirs, nil, false)
+}
+
+func (s *rdcw) watchWithParents(dirs, parents []string) error {
+	return s.watchRoots(dirs, parents, false)
 }
 
 // watchTrees validates that every explicit root exists and is a directory
@@ -132,11 +177,51 @@ func (s *rdcw) watchTrees(dirs []string, _ int) error {
 			return fmt.Errorf("watching %s: %w", r, errorDirectory)
 		}
 	}
-	return s.watchRoots(dirs, true)
+	return s.watchRoots(dirs, nil, true)
 }
 
-func (s *rdcw) watchRoots(dirs []string, strict bool) error {
-	rs := roots(dirs)
+func (s *rdcw) watchRoots(dirs, parents []string, strict bool) error {
+	watchSubtree := strict || s.recursive
+	var entryRoots []string
+	if watchSubtree {
+		entryRoots = roots(dirs)
+	} else {
+		entryRoots = make([]string, 0, len(dirs))
+		for _, d := range dirs {
+			if d != "" {
+				entryRoots = append(entryRoots, filepath.Clean(d))
+			}
+		}
+		slices.Sort(entryRoots)
+		entryRoots = slices.Compact(entryRoots)
+	}
+	want := make(map[string]bool, len(entryRoots)+len(parents))
+	for _, r := range entryRoots {
+		want[r] = watchSubtree
+	}
+	for _, p := range parents {
+		if p == "" {
+			continue
+		}
+		c := filepath.Clean(p)
+		if _, exists := want[c]; exists {
+			continue
+		}
+		if watchSubtree {
+			covered := false
+			for _, er := range entryRoots {
+				if within(er, c) {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+		}
+		want[c] = false // parent-only: never watch sibling subtrees recursively
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing {
@@ -148,17 +233,18 @@ func (s *rdcw) watchRoots(dirs []string, strict bool) error {
 	if strict {
 		s.isTree = true
 	}
-	// Open new roots before dropping old ones so events during a root
-	// transition (such as narrowing from a parent directory to a child
-	// directory) are not missed between cancelling and re-issuing reads.
+	// Open new or mode-changed roots before dropping old ones so events
+	// during a root transition are not missed between cancelling and re-issuing reads.
 	var opened []string
-	for _, r := range rs {
-		if _, ok := s.roots[r]; ok {
+	var replacedOld []*rdcwDir
+	for r, sub := range want {
+		if cur, ok := s.roots[r]; ok && cur.subtree == sub {
 			continue
 		}
-		d, err := s.open(r)
+		d, err := s.open(r, sub)
 		if err != nil {
-			if !strict && (errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND)) {
+			if !strict && (errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND) ||
+				(!sub && errors.Is(err, syscall.ERROR_ACCESS_DENIED))) {
 				continue
 			}
 			for _, o := range opened {
@@ -167,11 +253,17 @@ func (s *rdcw) watchRoots(dirs []string, strict bool) error {
 			}
 			return err
 		}
+		if cur, ok := s.roots[r]; ok {
+			replacedOld = append(replacedOld, cur)
+		}
 		s.roots[r] = d
 		opened = append(opened, r)
 	}
+	for _, old := range replacedOld {
+		s.drop(old)
+	}
 	for r, d := range s.roots {
-		if _, ok := slices.BinarySearch(rs, r); !ok {
+		if _, ok := want[r]; !ok {
 			s.drop(d)
 			delete(s.roots, r)
 		}
@@ -180,8 +272,8 @@ func (s *rdcw) watchRoots(dirs []string, strict bool) error {
 }
 
 // open starts reading the changes below path. s.mu is held.
-func (s *rdcw) open(path string) (*rdcwDir, error) {
-	p, err := syscall.UTF16PtrFromString(path)
+func (s *rdcw) open(path string, subtree bool) (*rdcwDir, error) {
+	p, err := syscall.UTF16PtrFromString(winLongPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +287,7 @@ func (s *rdcw) open(path string) (*rdcwDir, error) {
 		syscall.CloseHandle(h)
 		return nil, fmt.Errorf("watching %s: %w", path, err)
 	}
-	d := &rdcwDir{path: path, h: h}
+	d := &rdcwDir{path: path, h: h, subtree: subtree}
 	s.dirs[&d.ov] = d
 	if err := s.read(d); err != nil {
 		delete(s.dirs, &d.ov)
@@ -208,7 +300,7 @@ func (s *rdcw) open(path string) (*rdcwDir, error) {
 // read issues the next read on d. s.mu is held.
 func (s *rdcw) read(d *rdcwDir) error {
 	d.ov = syscall.Overlapped{}
-	err := syscall.ReadDirectoryChanges(d.h, &d.buf[0], rdcwBufSize, true, rdcwMask, nil, &d.ov, 0)
+	err := syscall.ReadDirectoryChanges(d.h, &d.buf[0], rdcwBufSize, d.subtree, rdcwMask, nil, &d.ov, 0)
 	if err != nil {
 		return err
 	}
@@ -235,15 +327,27 @@ func (s *rdcw) signalClosed() {
 func (s *rdcw) loop() {
 	defer func() {
 		s.mu.Lock()
+		s.closing = true
+		pending := make([]*rdcwDir, 0, len(s.dirs))
 		for _, d := range s.dirs {
+			pending = append(pending, d)
+		}
+		s.roots = nil
+		s.mu.Unlock()
+		// Wait for every in-flight overlapped read to finish cancelling while
+		// s.dirs still holds references to each rdcwDir (buf + ov), so the
+		// kernel never writes to reclaimed Go memory.
+		for _, d := range pending {
 			if d.pending {
-				syscall.CancelIoEx(d.h, &d.ov)
+				_ = syscall.CancelIoEx(d.h, &d.ov)
+				var n uint32
+				_ = getOverlappedResult(d.h, &d.ov, &n, true)
+				d.pending = false
 			}
 			syscall.CloseHandle(d.h)
 		}
+		s.mu.Lock()
 		clear(s.dirs)
-		s.roots = nil
-		s.closing = true
 		s.mu.Unlock()
 		syscall.CloseHandle(s.port)
 		s.signalClosed()
@@ -314,11 +418,15 @@ func (s *rdcw) loop() {
 			// The buffer overflowed (n is 0), or the read failed, as when
 			// the root itself is deleted.
 			events = nil
+		case s.isAll():
+			// Queue already marked overflowed; skip parsing until take().
+			events = nil
 		default:
 			events = parseNotify(d.path, d.buf[:n])
 		}
 		var rerr error
 		var failedPath string
+		var failedSubtree bool
 		var isTree bool
 		if rerr = s.read(d); rerr != nil {
 			// Re-arming failed: close the handle and drop the root.
@@ -326,15 +434,33 @@ func (s *rdcw) loop() {
 			delete(s.dirs, ov)
 			delete(s.roots, d.path)
 			failedPath = d.path
+			failedSubtree = d.subtree
 			isTree = s.isTree
 		}
 		s.mu.Unlock()
 		if rerr != nil {
-			if !isTree {
-				if _, serr := os.Stat(failedPath); errors.Is(serr, os.ErrNotExist) {
+			if fi, serr := os.Stat(failedPath); serr == nil && fi.IsDir() {
+				// Root directory was atomically replaced; try re-opening it
+				// instead of permanently falling back to polling / ErrUnwatched.
+				s.mu.Lock()
+				var reopenErr error
+				if !s.closing {
+					if _, exists := s.roots[failedPath]; !exists {
+						if nd, oerr := s.open(failedPath, failedSubtree); oerr == nil {
+							s.roots[failedPath] = nd
+						} else {
+							reopenErr = oerr
+						}
+					}
+				}
+				s.mu.Unlock()
+				if reopenErr == nil {
 					s.lost()
 					continue
 				}
+			} else if !isTree && errors.Is(serr, os.ErrNotExist) {
+				s.lost()
+				continue
 			}
 			s.fail(fmt.Errorf("watching %s: %w", failedPath, rerr))
 			continue

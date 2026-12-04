@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // A source is the operating system's word that something below a set of
@@ -38,6 +39,18 @@ type parentWatcher interface {
 	watchWithParents(dirs, parents []string) error
 }
 
+// A treeRootSource is a source that watches whole directory subtrees from
+// their roots (FSEvents on macOS, ReadDirectoryChangesW on Windows), so a
+// recursive Watcher only needs to pass root directories rather than every
+// discovered subdirectory.
+type treeRootSource interface {
+	watchesSubtrees() bool
+	// watchesExistingRootDeletion reports whether watching an existing
+	// directory root directly already reports its deletion/replacement
+	// without needing its parent directory watched too.
+	watchesExistingRootDeletion() bool
+}
+
 // queueCap bounds the paths a queue holds between takes; past it the
 // queue reports that events were lost, which costs one full rescan.
 const queueCap = 4096
@@ -46,16 +59,22 @@ const queueCap = 4096
 // platform code pushes from whatever thread it is called on and never
 // blocks.
 type queue struct {
-	mu    sync.Mutex
-	paths []string
-	all   bool
-	err   error
-	ch    chan struct{}
+	mu      sync.Mutex
+	paths   []string
+	all     bool
+	allFlag atomic.Bool
+	err     error
+	ch      chan struct{}
 }
 
 func newQueue() queue { return queue{ch: make(chan struct{}, 1)} }
 
+func (q *queue) isAll() bool { return q.allFlag.Load() }
+
 func (q *queue) push(path string) {
+	if q.allFlag.Load() {
+		return
+	}
 	q.mu.Lock()
 	q.pushLocked(path)
 	q.mu.Unlock()
@@ -63,11 +82,14 @@ func (q *queue) push(path string) {
 }
 
 func (q *queue) pushBatch(paths []string) {
-	if len(paths) == 0 {
+	if len(paths) == 0 || q.allFlag.Load() {
 		return
 	}
 	q.mu.Lock()
 	for _, p := range paths {
+		if q.all {
+			break
+		}
 		q.pushLocked(p)
 	}
 	q.mu.Unlock()
@@ -76,12 +98,15 @@ func (q *queue) pushBatch(paths []string) {
 
 func (q *queue) pushLocked(path string) {
 	switch {
+	case q.all:
+		// Already overflowed; ignore further paths until take().
 	case len(q.paths) > 0 && q.paths[len(q.paths)-1] == path:
 		// The same file again, as a write in steps reports it.
 	case len(q.paths) < queueCap:
 		q.paths = append(q.paths, path)
 	default:
 		q.all = true
+		q.allFlag.Store(true)
 	}
 }
 
@@ -89,6 +114,7 @@ func (q *queue) pushLocked(path string) {
 func (q *queue) lost() {
 	q.mu.Lock()
 	q.all = true
+	q.allFlag.Store(true)
 	q.mu.Unlock()
 	q.signal()
 }
@@ -117,6 +143,7 @@ func (q *queue) take() ([]string, bool, error) {
 	defer q.mu.Unlock()
 	p, all, err := q.paths, q.all, q.err
 	q.paths, q.all = nil, false
+	q.allFlag.Store(false)
 	return p, all, err
 }
 
@@ -274,6 +301,9 @@ func within(dir, path string) bool {
 			return false
 		}
 		return path != ".." && !strings.HasPrefix(path, ".."+string(filepath.Separator))
+	}
+	if filepath.VolumeName(dir) != filepath.VolumeName(path) {
+		return false
 	}
 	if !strings.HasPrefix(path, dir) {
 		return false

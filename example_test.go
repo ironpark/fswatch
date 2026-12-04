@@ -29,11 +29,16 @@ func Example() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out := make(chan fswatch.Batch)
+	ready := w.Ready()
 	go func() {
 		defer close(out)
 		w.Run(ctx, out)
 	}()
-	<-w.Ready()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		return
+	}
 
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("hello"), 0o644); err != nil {
 		fmt.Println(err)

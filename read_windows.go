@@ -10,8 +10,8 @@ import (
 // renaming it meanwhile: os.Open does not share deletion, so a file the
 // watcher reads the moment it changed could not be replaced by the
 // program still saving it until the read is over.
-func readFile(name string) ([]byte, error) {
-	p, err := syscall.UTF16PtrFromString(name)
+func readFile(name string, maxSize int64) ([]byte, error) {
+	p, err := syscall.UTF16PtrFromString(winLongPath(name))
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
 	}
@@ -30,7 +30,7 @@ func readFile(name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, &os.PathError{Op: "read", Path: name, Err: errNotRegular}
 	}
-	return readRegular(f, fi.Size())
+	return readRegular(f, fi.Size(), maxSize)
 }
 
 // transient reports whether err is Windows refusing because a file is open

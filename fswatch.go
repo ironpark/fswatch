@@ -3,7 +3,9 @@ package fswatch
 import (
 	"context"
 	"fmt"
+	"iter"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -50,8 +52,11 @@ type Event struct {
 	Dir bool
 	// Same reports, for a Write, that [Options.Content] judged the file
 	// the same as before: it was written, but nothing that matters
-	// changed. Drop such events with [Options.Filter] if they are of no
-	// interest.
+	// changed. Same is one-way: true means the file was proven unchanged;
+	// false means either its content changed or it could not be compared
+	// (no baseline fingerprint yet, read error, or larger than
+	// [Content.MaxSize]). Drop such events with [Options.Filter] if they
+	// are of no interest.
 	Same bool
 }
 
@@ -175,7 +180,7 @@ func then(a, b Event) (Event, bool) {
 	case a.Op == Create && b.Op == Remove:
 		return Event{}, false
 	case a.Op == Remove && b.Op != Remove:
-		if b.Dir {
+		if b.Dir || a.Dir {
 			b.Op, b.Same = Create, false
 		} else {
 			b.Op, b.Same = Write, false
@@ -223,20 +228,32 @@ func dedupEvents(evs []Event) []Event {
 
 // Content lets the caller judge what an edit to a file changed. It is
 // asked only about the files Match picks, so that the watcher reads no
-// others. Calls to Match and Sum are serialized by the watcher and do
-// not need to be safe for concurrent use.
+// others. Both Match and Sum must be set for Content to take effect.
+// Calls to Match and Sum are serialized by the watcher and do not need
+// to be safe for concurrent use; callbacks must not call [Watcher.Add],
+// [Watcher.Set], [Watcher.Remove], or [Watcher.Sync].
 type Content struct {
 	// Match reports whether the file at path is to be judged. Nil judges
 	// none.
 	Match func(path string) bool
 	// Sum returns what of data, the file's content, matters: two versions
 	// whose sums are equal are the same, and an edit from one to the other
-	// is reported with [Event.Same] set. It may return string(data).
+	// is reported with [Event.Same] set. The returned string is retained in
+	// memory for each watched file, so prefer a compact digest (such as a
+	// hash or normalized token hash) rather than returning string(data) on
+	// large files.
 	Sum func(path string, data []byte) string
+	// MaxSize, when positive, is the largest file size in bytes that the
+	// watcher reads for Sum. Larger files are skipped without reading and
+	// reported with [Event.Same] false. Zero or negative reads any size.
+	MaxSize int64
 }
 
-// The defaults of [Options].
+// The defaults and sentinel values of [Options] and [TreeOptions].
 const (
+	// Disabled turns off an optional duration such as [Options.Settle],
+	// [Options.Steady], [Options.Sweep], or [TreeOptions.Settle].
+	Disabled time.Duration = -1
 	// DefaultSettle is how long the watcher gathers what the system
 	// reports before it scans: a program's save is several events a few
 	// milliseconds apart.
@@ -246,9 +263,30 @@ const (
 	DefaultSteady = 50 * time.Millisecond
 	// DefaultPoll is the time between scans without notifications.
 	DefaultPoll = 250 * time.Millisecond
-	// DefaultRescan is the time between scans with them.
-	DefaultRescan = 2 * time.Second
+	// DefaultSweep is the time between periodic safety scans when
+	// notifications are active.
+	DefaultSweep = 2 * time.Second
 )
+
+// Stats is a snapshot of a [Watcher]'s operational state.
+type Stats struct {
+	// Mode is "notify" when OS notifications are active during Run,
+	// "poll" when polling (either by [Options.NoNotify] or after fallback),
+	// or "idle" when Run is not active.
+	Mode string
+	// Roots is the number of explicitly watched root paths.
+	Roots int
+	// Paths is the total number of watched paths (roots plus discovered
+	// directory entries).
+	Paths int
+	// Dirs is the number of listed directories.
+	Dirs int
+	// LastScan is the duration of the most recent completed scan.
+	LastScan time.Duration
+	// FallbackErr is the error that caused Run to fall back from OS
+	// notifications to polling, or nil.
+	FallbackErr error
+}
 
 // Options configure a [Watcher]. The zero value is ready to use.
 type Options struct {
@@ -262,39 +300,55 @@ type Options struct {
 	// it says. [DefaultIgnore] and [NewIgnore] return an [Ignorer];
 	// [IgnoreFunc] adapts a plain function. When an [*Ignore] with Git
 	// enabled is given, the watcher resets it and rescans automatically
-	// when a .gitignore changes. Nil leaves nothing out.
+	// when a .gitignore changes; changes that bring files into or out of
+	// the ignored set are reported as Create/Remove events. Custom
+	// Ignorer callbacks may call [Watcher.Len] or [Watcher.Roots], but
+	// must not call [Watcher.Add], [Watcher.Remove], or [Watcher.Set].
+	// Nil leaves nothing out.
 	Ignore Ignorer
 	// Filter, when set, is asked about each event before it is reported;
-	// false drops it.
+	// false drops it. Filter runs after steady waits and [Options.Content]
+	// reads, so use Ignore rather than Filter to exclude noisy paths.
+	// Filter must not call [Watcher.Sync].
 	Filter func(Event) bool
-	// Content, when its fields are set, judges edits to the files it
-	// picks; see [Content].
+	// Content, when both Match and Sum are set, judges edits to the files
+	// it picks; see [Content].
 	Content Content
 	// Settle is how long the watcher gathers what the system reports
 	// before it scans, so that the steps of one save are one scan and one
-	// batch. Zero is [DefaultSettle]; a negative duration scans at once.
+	// batch. Zero is [DefaultSettle]; [Disabled] (or any negative
+	// duration) scans at once.
 	Settle time.Duration
 	// Steady is how long a file found empty, or changing while it is
 	// looked at, is looked at again before it is reported as it is: a
 	// save may be caught between truncating a file and writing it. Zero is
-	// [DefaultSteady]; a negative duration reports at once.
+	// [DefaultSteady]; [Disabled] (or any negative duration) reports at
+	// once.
 	Steady time.Duration
 	// Poll is the time between scans when there are no notifications.
 	// Zero or negative is [DefaultPoll].
 	Poll time.Duration
-	// Rescan is the time between scans when there are, for a
-	// notification that never came. Zero is [DefaultRescan]; a negative
-	// duration disables periodic rescans while notifications are active.
-	Rescan time.Duration
+	// Sweep is the time between periodic safety scans while notifications
+	// are active, catching notifications the OS never delivered (such as
+	// on network mounts, replaced roots, or case-mismatched paths). Zero
+	// is [DefaultSweep]; [Disabled] (or any negative duration) disables
+	// periodic safety scans and removes that safety net.
+	Sweep time.Duration
 	// NoNotify polls instead of asking the operating system, for a file
 	// system whose notifications cannot be trusted, such as a network
 	// mount, and for tests.
 	NoNotify bool
 	// Logf, when set, is told what a person should know, such as the
-	// watcher falling back to polling and why.
+	// watcher falling back to polling and why. It may be called from
+	// multiple goroutines.
 	Logf func(format string, args ...any)
-	// Tracef, when set, is told each decision the watcher makes.
+	// Tracef, when set, is told each decision the watcher makes. It may
+	// be called from multiple goroutines.
 	Tracef func(format string, args ...any)
+	// OnReady, when set, is called once Run has installed its watches and is
+	// ready to report changes. It is not called if Run exits before becoming
+	// ready (for example, when ctx is already canceled).
+	OnReady func()
 }
 
 func (o *Options) defaults() {
@@ -307,8 +361,8 @@ func (o *Options) defaults() {
 	if o.Poll <= 0 {
 		o.Poll = DefaultPoll
 	}
-	if o.Rescan == 0 {
-		o.Rescan = DefaultRescan
+	if o.Sweep == 0 {
+		o.Sweep = DefaultSweep
 	}
 }
 
@@ -326,19 +380,21 @@ type Watcher struct {
 	// newSource opens the system's source; tests replace it.
 	newSource func(recursive bool, skip func(dir string) bool) (source, error)
 
-	syncs       chan syncReq   // Sync's requests to Run
-	rescans     chan struct{}  // Rescan's
-	changed     chan struct{}  // the set changed shape: Add, Remove, Set
-	run         sync.Mutex     // held while Run runs
-	runMu       sync.Mutex     // guards state, stateCh, ready, readyClosed
-	state       runState       // idle, busy (Sync / Run setup-teardown), or running
-	stateCh     chan struct{}  // closed on any state transition out of non-idle
-	ready       chan struct{}  // closed once Run has watches in place (or exits early)
-	readyClosed bool           // whether ready has been closed for the current Run
-	bgMu        sync.Mutex     // serializes bg.Add against bg.Wait
-	bg          sync.WaitGroup // fingerprinting
-	contentMu   sync.Mutex     // serializes Content.Match and Content.Sum
-	reconcileMu sync.Mutex     // serializes Add/Remove/Set and scan reconcile; always acquired before mu
+	syncs       chan syncReq  // Sync's requests to Run
+	rescans     chan struct{} // Rescan's
+	changed     chan struct{} // the set changed shape: Add, Remove, Set
+	run         sync.Mutex    // held while Run runs
+	runMu       sync.Mutex    // guards state, stateCh, ready, readyClosed
+	state       runState      // idle, busy (Sync / Run setup-teardown), or running
+	stateCh     chan struct{} // closed on any state transition out of non-idle
+	ready       chan struct{} // closed once Run has watches in place (or exits early)
+	readyClosed bool          // whether ready has been closed for the current Run
+	bgMu        sync.Mutex    // guards bgActive, bgStop; paired with bgCond
+	bgCond      *sync.Cond    // signaled when bgActive drops to 0
+	bgActive    int           // active background fingerprinting goroutines
+	bgStop      chan struct{} // closed to cancel active fingerprinting goroutines
+	contentMu   sync.Mutex    // serializes Content.Match and Content.Sum
+	reconcileMu sync.Mutex    // serializes Add/Remove/Set and scan reconcile; always acquired before mu
 
 	mu     sync.Mutex
 	roots  map[string]bool      // the paths given
@@ -349,17 +405,25 @@ type Watcher struct {
 	// recursive watch lists in turn.
 	entries     map[string]map[string]bool
 	sums        map[string]fileSum
-	outbox      *Batch               // undelivered changes, preserved across Run exits and canceled Sync
-	readErrs    map[string]string    // last ReadDir error logged per dir, to avoid spam
-	racyDirs    map[string]time.Time // recently modified dirs to re-list once past coarse mtime tick
-	pendingLogs []string             // log lines queued under w.mu, flushed after Unlock
-	ignoreGen   uint64               // last observed generation of *Ignore
-	ignoreSub   uint64               // active onReset subscription ID during Run
-	shape       int                  // counts changes to roots and entries' keys
-	peak        int                  // the most paths files held since its maps were made
+	outbox      *Batch                  // undelivered changes (fast single-batch path or materialized cache)
+	outboxMap   map[string]Event        // promoted map on multi-merge backpressure for O(K) merging
+	outboxAt    time.Time               // earliest At when outboxMap is active
+	outboxDirty bool                    // true when outbox needs re-materializing from outboxMap
+	readErrs    map[string]readErrState // last ReadDir error and retry backoff per dir
+	racyDirs    map[string]time.Time    // recently modified dirs to re-list once past coarse mtime tick
+	pendingLogs []string                // log lines queued under w.mu, flushed after Unlock
+	ignoreGen   uint64                  // last observed generation of *Ignore
+	ignoreSub   uint64                  // active onReset subscription ID during Run
+	shape       int                     // counts changes to roots and entries' keys
+	peak        int                     // the most paths files held since its maps were made
 	// scanned is check's slice of the paths and stamps it stats, kept
 	// for the next check; only the one goroutine checking uses it.
-	scanned []seenStamp
+	scanned     []seenStamp
+	mode        string        // "", "notify", or "poll"
+	lastScan    time.Duration // duration of last completed scan
+	fallbackErr error         // reason Run fell back to polling, if any
+	// hintScanThreshold overrides defaultHintScanThreshold in tests when > 0.
+	hintScanThreshold int
 	// onFull, when set, is called as a full rescan starts; for tests.
 	onFull func()
 }
@@ -373,6 +437,7 @@ type fileSum struct {
 
 // New returns a watcher of nothing yet; [Watcher.Add] gives it paths.
 func New(opts Options) *Watcher {
+	opts.Ignore = normalizeIgnorer(opts.Ignore)
 	opts.defaults()
 	w := &Watcher{
 		o:         opts,
@@ -385,11 +450,15 @@ func New(opts Options) *Watcher {
 		files:     map[string]fileEntry{},
 		entries:   map[string]map[string]bool{},
 		sums:      map[string]fileSum{},
-		readErrs:  map[string]string{},
+		readErrs:  map[string]readErrState{},
 		racyDirs:  map[string]time.Time{},
 	}
+	w.bgCond = sync.NewCond(&w.bgMu)
 	if ig := w.ignoreRules(); ig != nil {
 		w.ignoreGen = ig.generation()
+	}
+	if (opts.Content.Match != nil) != (opts.Content.Sum != nil) {
+		w.logf("Content requires both Match and Sum to be set; Content judging is disabled")
 	}
 	return w
 }
@@ -619,6 +688,7 @@ func (w *Watcher) Add(paths ...string) {
 // found below them. Empty strings are ignored.
 func (w *Watcher) Remove(paths ...string) {
 	w.reconcileMu.Lock()
+	removed := false
 	w.mu.Lock()
 	for _, p := range paths {
 		if p == "" {
@@ -628,9 +698,14 @@ func (w *Watcher) Remove(paths ...string) {
 		if w.roots[p] {
 			delete(w.roots, p)
 			w.shape++
+			removed = true
 		}
 	}
 	w.mu.Unlock()
+	if !removed {
+		w.reconcileMu.Unlock()
+		return
+	}
 	w.reconcile()
 	w.reconcileMu.Unlock()
 	w.flushLogs()
@@ -699,7 +774,9 @@ func (w *Watcher) Set(paths []string) (added []string) {
 			}
 			fe = fileEntry{st: st, gen: gen}
 		} else if hasContent {
-			stamped = append(stamped, pathGen{p, fe.gen})
+			if _, hasSum := w.sums[p]; !hasSum {
+				stamped = append(stamped, pathGen{p, fe.gen})
+			}
 		}
 		if fe.st.dir() {
 			if _, listed := w.entries[p]; !listed {
@@ -730,11 +807,71 @@ func (w *Watcher) Set(paths []string) (added []string) {
 }
 
 // Len returns the number of paths watched: those given, and those found
-// in the directories among them.
+// in the directories among them. For only the explicitly added roots, use
+// len([Watcher.Roots]).
 func (w *Watcher) Len() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return len(w.files)
+}
+
+// Roots returns a sorted copy of the root paths explicitly added to w.
+func (w *Watcher) Roots() []string {
+	w.mu.Lock()
+	out := make([]string, 0, len(w.roots))
+	for r := range w.roots {
+		out = append(out, r)
+	}
+	w.mu.Unlock()
+	slices.Sort(out)
+	return out
+}
+
+// Stats returns a snapshot of w's operational state.
+func (w *Watcher) Stats() Stats {
+	w.mu.Lock()
+	mode := w.mode
+	if mode == "" {
+		mode = "idle"
+	}
+	st := Stats{
+		Mode:        mode,
+		Roots:       len(w.roots),
+		Paths:       len(w.files),
+		Dirs:        len(w.entries),
+		LastScan:    w.lastScan,
+		FallbackErr: w.fallbackErr,
+	}
+	w.mu.Unlock()
+	return st
+}
+
+// Batches runs w until ctx is done or the caller stops iterating, yielding
+// each [Batch] of changes. It is a range-over-func wrapper around [Watcher.Run]
+// that ensures Run exits and releases all resources before Batches returns.
+func (w *Watcher) Batches(ctx context.Context) iter.Seq[Batch] {
+	return func(yield func(Batch) bool) {
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		out := make(chan Batch)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer close(out)
+			w.Run(runCtx, out)
+		}()
+		defer func() {
+			cancel()
+			for range out {
+			}
+			<-done
+		}()
+		for b := range out {
+			if !yield(b) {
+				return
+			}
+		}
+	}
 }
 
 // reshaped tells Run that the directories to watch may have changed.
@@ -784,6 +921,12 @@ func (w *Watcher) setState(st runState) {
 // installed its watches and is ready to report changes, or when Run
 // returns early. Once Run has returned, Ready returns a new channel for
 // the next Run.
+//
+// Callers waiting on Ready should capture the channel before starting
+// Run and select alongside ctx.Done() (or Run's completion), so an early
+// exit before Ready is called cannot observe the next Run's unclosed
+// channel. For a callback invoked only on successful startup, set
+// [Options.OnReady].
 func (w *Watcher) Ready() <-chan struct{} {
 	w.runMu.Lock()
 	defer w.runMu.Unlock()
@@ -821,8 +964,29 @@ func (w *Watcher) finishRun() {
 
 func (w *Watcher) waitBG() {
 	w.bgMu.Lock()
-	w.bg.Wait()
+	for w.bgActive > 0 {
+		w.bgCond.Wait()
+	}
 	w.bgMu.Unlock()
+}
+
+func (w *Watcher) cancelAndWaitBG() {
+	w.bgMu.Lock()
+	if w.bgStop != nil {
+		close(w.bgStop)
+		w.bgStop = nil
+	}
+	for w.bgActive > 0 {
+		w.bgCond.Wait()
+	}
+	w.bgMu.Unlock()
+}
+
+// Close cancels any in-flight background fingerprinting goroutines started
+// by [Watcher.Add] or [Watcher.Set] and waits for them to finish. It is
+// useful when using Sync without Run; calling Close is safe at any time.
+func (w *Watcher) Close() {
+	w.cancelAndWaitBG()
 }
 
 // Sync scans now and returns what it found with whatever was waiting to
@@ -901,47 +1065,96 @@ func (w *Watcher) mergeOutbox(b Batch) {
 		return
 	}
 	w.mu.Lock()
-	if w.outbox == nil {
+	if w.outboxMap == nil && w.outbox == nil {
 		cp := b
 		w.outbox = &cp
-	} else {
-		w.outbox.merge(b)
-		if len(w.outbox.Changes) == 0 {
-			w.outbox = nil
+		w.mu.Unlock()
+		return
+	}
+	// Promote to a map on the second undelivered merge so sustained
+	// backpressure stays O(K) instead of O(K^2) slice copying.
+	if w.outboxMap == nil {
+		w.outboxMap = make(map[string]Event, len(w.outbox.Changes)+len(b.Changes))
+		for _, e := range w.outbox.Changes {
+			w.outboxMap[e.Path] = e
 		}
+		w.outboxAt = w.outbox.At
+		w.outbox = nil
+	}
+	if w.outboxAt.IsZero() || (!b.At.IsZero() && b.At.Before(w.outboxAt)) {
+		w.outboxAt = b.At
+	}
+	for _, e := range b.Changes {
+		if prev, ok := w.outboxMap[e.Path]; ok {
+			if m, keep := then(prev, e); keep {
+				w.outboxMap[e.Path] = m
+			} else {
+				delete(w.outboxMap, e.Path)
+			}
+		} else {
+			w.outboxMap[e.Path] = e
+		}
+	}
+	if len(w.outboxMap) == 0 {
+		w.outboxMap = nil
+		w.outboxAt = time.Time{}
+		w.outbox = nil
+		w.outboxDirty = false
+	} else {
+		w.outbox = nil
+		w.outboxDirty = true
 	}
 	w.mu.Unlock()
 }
 
-func (w *Watcher) peekOutbox() (Batch, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+func (w *Watcher) materializeOutboxLocked() (Batch, bool) {
+	if w.outboxDirty && len(w.outboxMap) > 0 {
+		es := make([]Event, 0, len(w.outboxMap))
+		for _, e := range w.outboxMap {
+			es = append(es, e)
+		}
+		sortEvents(es)
+		w.outbox = &Batch{Changes: es, At: w.outboxAt}
+		w.outboxDirty = false
+	}
 	if w.outbox == nil || len(w.outbox.Changes) == 0 {
 		return Batch{}, false
 	}
 	return *w.outbox, true
 }
 
+func (w *Watcher) peekOutbox() (Batch, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.materializeOutboxLocked()
+}
+
 func (w *Watcher) takeOutbox() Batch {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.outbox == nil {
+	b, ok := w.materializeOutboxLocked()
+	w.outbox = nil
+	w.outboxMap = nil
+	w.outboxAt = time.Time{}
+	w.outboxDirty = false
+	if !ok {
 		return Batch{}
 	}
-	b := *w.outbox
-	w.outbox = nil
 	return b
 }
 
 func (w *Watcher) clearOutbox() {
 	w.mu.Lock()
 	w.outbox = nil
+	w.outboxMap = nil
+	w.outboxAt = time.Time{}
+	w.outboxDirty = false
 	w.mu.Unlock()
 }
 
 func (w *Watcher) scanIdle(ctx context.Context) (Batch, error) {
 	defer w.setState(stateIdle)
-	b, _, err := w.checkCtx(ctx, false, nil)
+	b, _, err := w.checkCtx(ctx, false, w.takeDueDirs())
 	if len(b.Changes) > 0 {
 		w.mergeOutbox(b)
 	}
@@ -960,7 +1173,7 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 	defer w.run.Unlock()
 	w.claimRun()
 	defer w.finishRun()
-	defer w.waitBG()
+	defer w.cancelAndWaitBG()
 	if ctx.Err() != nil {
 		return
 	}
@@ -977,7 +1190,12 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 		}()
 	}
 	l := w.startRun(ctx, out)
-	defer l.stop()
+	defer func() {
+		l.stop()
+		w.mu.Lock()
+		w.mode = ""
+		w.mu.Unlock()
+	}()
 	l.rewatch()
 	if w.Len() > 0 {
 		l.check(false, nil)
@@ -986,10 +1204,14 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 	}
 	w.setState(stateRunning)
 	w.markReady()
+	if w.o.OnReady != nil {
+		w.o.OnReady()
+	}
 	defer w.setState(stateBusy)
 	for {
 		send, b := l.pending()
 		wake := l.notices()
+		l.armRetry()
 		select {
 		case <-ctx.Done():
 			return
@@ -1000,7 +1222,12 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 		case <-l.settle:
 			l.onSettle()
 		case <-l.tickC():
-			l.check(false, w.takeRacyDirs())
+			_ = l.check(false, w.takeDueDirs())
+		case <-l.retryC:
+			l.retryC = nil
+			if due := w.takeDueDirs(); len(due) > 0 {
+				_ = l.check(false, due)
+			}
 		case <-w.rescans:
 			l.onRescan()
 		case <-w.changed:
@@ -1025,6 +1252,8 @@ type runLoop struct {
 	tick       *time.Ticker
 	settle     <-chan time.Time
 	timer      *time.Timer
+	retryC     <-chan time.Time
+	retryTimer *time.Timer
 }
 
 // startRun assembles a run loop: the system source, if there is one, and
@@ -1032,10 +1261,18 @@ type runLoop struct {
 func (w *Watcher) startRun(ctx context.Context, out chan<- Batch) *runLoop {
 	l := &runLoop{w: w, ctx: ctx, out: out, watchShape: -1, scanShape: -1}
 	l.src = w.openSource()
+	w.mu.Lock()
+	if l.src == nil {
+		w.mode = "poll"
+	} else {
+		w.mode = "notify"
+		w.fallbackErr = nil
+	}
+	w.mu.Unlock()
 	if l.src == nil {
 		l.tick = time.NewTicker(w.o.Poll)
-	} else if w.o.Rescan > 0 {
-		l.tick = time.NewTicker(w.o.Rescan)
+	} else if w.o.Sweep > 0 {
+		l.tick = time.NewTicker(w.o.Sweep)
 	}
 	return l
 }
@@ -1063,12 +1300,37 @@ func (l *runLoop) stop() {
 	if l.timer != nil {
 		l.timer.Stop()
 	}
+	if l.retryTimer != nil {
+		l.retryTimer.Stop()
+	}
 	if l.src != nil {
 		l.src.close()
 	}
 	if l.tick != nil {
 		l.tick.Stop()
 	}
+}
+
+// armRetry schedules a one-shot timer for pending racyDirs / readErrs retries
+// when no periodic tick is active (Rescan < 0 with notifications).
+func (l *runLoop) armRetry() {
+	if l.tick != nil || l.retryC != nil {
+		return
+	}
+	due, ok := l.w.nextDueDir()
+	if !ok {
+		return
+	}
+	d := time.Until(due)
+	if d < 0 {
+		d = 0
+	}
+	if l.retryTimer == nil {
+		l.retryTimer = time.NewTimer(d)
+	} else {
+		l.retryTimer.Reset(d)
+	}
+	l.retryC = l.retryTimer.C
 }
 
 // tickC returns the ticker's channel, or nil when periodic rescans are
@@ -1085,11 +1347,19 @@ func (l *runLoop) tickC() <-chan time.Time {
 // with the directories to watch.
 func (l *runLoop) rewatch() bool {
 	w := l.w
+	trs, isTreeRoot := l.src.(treeRootSource)
+	useTreeRoots := isTreeRoot && w.o.Recursive && trs.watchesSubtrees()
+	skipExistingParents := useTreeRoots && trs.watchesExistingRootDeletion()
+
 	w.mu.Lock()
 	s := w.shape
 	var entryDirs, parentDirs []string
 	if s != l.watchShape && l.src != nil {
-		entryDirs, parentDirs = w.dirs()
+		if useTreeRoots {
+			entryDirs, parentDirs = w.rootDirs(skipExistingParents)
+		} else {
+			entryDirs, parentDirs = w.dirs()
+		}
 	}
 	w.mu.Unlock()
 	if s == l.watchShape {
@@ -1097,6 +1367,29 @@ func (l *runLoop) rewatch() bool {
 	}
 	l.watchShape = s
 	if l.src != nil {
+		// If a root's immediate parent does not exist yet (e.g. a file root
+		// under missing intermediate directories), watch the nearest existing
+		// ancestor directory so creating the intermediate directory wakes us.
+		if len(parentDirs) > 0 {
+			resolved := make([]string, 0, len(parentDirs))
+			for _, p := range parentDirs {
+				cur := p
+				for {
+					if stat(cur).dir() {
+						resolved = append(resolved, cur)
+						break
+					}
+					next := parentOf(cur)
+					if next == cur {
+						resolved = append(resolved, p)
+						break
+					}
+					cur = next
+				}
+			}
+			slices.Sort(resolved)
+			parentDirs = slices.Compact(resolved)
+		}
 		var err error
 		if pw, ok := l.src.(parentWatcher); ok {
 			err = pw.watchWithParents(entryDirs, parentDirs)
@@ -1115,7 +1408,10 @@ func (l *runLoop) rewatch() bool {
 }
 
 // check scans and holds on to what changed, for the loop to send.
-func (l *runLoop) check(full bool, relist map[string]bool) {
+// If installing OS watches after a shape change closes a race window,
+// it runs a follow-up scan so entries created before watches took effect
+// are not missed.
+func (l *runLoop) check(full bool, relist map[string]bool) error {
 	watchedBefore := l.watchShape
 	b, snapShape, err := l.w.checkCtx(l.ctx, full, relist)
 	if len(b.Changes) > 0 {
@@ -1124,7 +1420,33 @@ func (l *runLoop) check(full bool, relist map[string]bool) {
 	if err == nil && snapShape == watchedBefore {
 		l.scanShape = snapShape
 	}
-	l.rewatch()
+	if err != nil {
+		return err
+	}
+	if l.src == nil {
+		l.rewatch()
+		return nil
+	}
+	for range 2 {
+		if !l.rewatch() || l.src == nil {
+			break
+		}
+		if err := l.ctx.Err(); err != nil {
+			return err
+		}
+		watchedBefore = l.watchShape
+		b, snapShape, err = l.w.checkCtx(l.ctx, false, nil)
+		if len(b.Changes) > 0 {
+			l.w.mergeOutbox(b)
+		}
+		if err == nil && snapShape == watchedBefore {
+			l.scanShape = snapShape
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // pending says what the loop may send: the batch found and not sent
@@ -1153,35 +1475,80 @@ func (l *runLoop) woken() {
 		return
 	}
 	if l.settle == nil {
-		l.timer = time.NewTimer(l.w.o.Settle)
+		if l.timer == nil {
+			l.timer = time.NewTimer(l.w.o.Settle)
+		} else {
+			l.timer.Reset(l.w.o.Settle)
+		}
 		l.settle = l.timer.C
 	}
+}
+
+const defaultHintScanThreshold = 4096
+
+func (w *Watcher) hintThreshold() int {
+	if w.hintScanThreshold > 0 {
+		return w.hintScanThreshold
+	}
+	return defaultHintScanThreshold
+}
+
+func (l *runLoop) checkHints(hints []string, relist map[string]bool) error {
+	b, needFull, err := l.w.checkHintsCtx(l.ctx, hints, relist)
+	if needFull {
+		return l.check(true, nil)
+	}
+	if len(b.Changes) > 0 {
+		l.w.mergeOutbox(b)
+	}
+	if err != nil {
+		return err
+	}
+	if l.src != nil {
+		for range 2 {
+			if !l.rewatch() || l.src == nil {
+				break
+			}
+			if err := l.ctx.Err(); err != nil {
+				return err
+			}
+			// After shape changed and new watches installed, run a full check
+			// to close any window on newly discovered directories.
+			return l.check(false, nil)
+		}
+	}
+	return nil
 }
 
 // onSettle takes what the system gathered in the settle time: a lost
 // source or a lost notice means everything is scanned, otherwise only
 // what is relevant.
 func (l *runLoop) onSettle() {
-	l.settle, l.timer = nil, nil
+	l.settle = nil
 	if l.src == nil {
 		return
 	}
 	paths, all, err := l.src.take()
 	if err != nil {
 		l.fallBack(err)
-		l.check(true, nil)
+		_ = l.check(true, nil)
 		return
 	}
 	if all {
 		l.w.tracef("the system lost events: rescanning everything")
-		l.check(true, nil)
+		_ = l.check(true, nil)
 		return
 	}
-	scan, relist := l.w.relevant(paths)
+	scan, relist, hints := l.w.relevantHints(paths)
 	l.w.tracef("notified of %d paths: scan %v", len(paths), scan)
-	if scan {
-		l.check(false, relist)
+	if !scan {
+		return
 	}
+	if l.w.o.Sweep > 0 && len(hints) > 0 && l.w.Len() > l.w.hintThreshold() {
+		_ = l.checkHints(hints, relist)
+		return
+	}
+	_ = l.check(false, relist)
 }
 
 // onChanged rewatched after Add, Remove or Set changed the paths, and
@@ -1208,9 +1575,9 @@ func (l *runLoop) serve(runCtx context.Context, req syncReq) {
 	if req.ctx.Err() != nil {
 		return
 	}
-	if l.timer != nil {
+	if l.settle != nil {
 		l.timer.Stop()
-		l.settle, l.timer = nil, nil
+		l.settle = nil
 	}
 	var full bool
 	var relist map[string]bool
@@ -1230,7 +1597,21 @@ func (l *runLoop) serve(runCtx context.Context, req syncReq) {
 			_, relist = l.w.relevant(paths)
 		}
 	}
-	l.check(full, relist)
+	if due := l.w.takeDueDirs(); len(due) > 0 {
+		if relist == nil {
+			relist = due
+		} else {
+			for d := range due {
+				relist[d] = true
+			}
+		}
+	}
+	if err := l.check(full, relist); err != nil || runCtx.Err() != nil {
+		return
+	}
+	if req.ctx.Err() != nil {
+		return
+	}
 	b, _ := l.w.peekOutbox()
 	select {
 	case req.reply <- b:
@@ -1251,6 +1632,9 @@ func (w *Watcher) openSource() source {
 		return w.ignoredBelow(w.rootFor(dir), dir, true)
 	})
 	if err != nil {
+		w.mu.Lock()
+		w.fallbackErr = err
+		w.mu.Unlock()
 		w.logf("%v; looking for changes every %s instead", err, w.o.Poll)
 		return nil
 	}
@@ -1259,6 +1643,10 @@ func (w *Watcher) openSource() source {
 
 // fallBack gives up on src after err, for polling.
 func (l *runLoop) fallBack(err error) {
+	l.w.mu.Lock()
+	l.w.mode = "poll"
+	l.w.fallbackErr = err
+	l.w.mu.Unlock()
 	l.w.logf("%v; looking for changes every %s instead", err, l.w.o.Poll)
 	l.src.close()
 	l.src = nil
@@ -1267,6 +1655,15 @@ func (l *runLoop) fallBack(err error) {
 	} else {
 		l.tick.Reset(l.w.o.Poll)
 	}
+}
+
+// parentOf returns the parent directory of cleaned path r, avoiding
+// Go's filepath.Dir("..") == "." inversion for ".." chains.
+func parentOf(r string) string {
+	if r == ".." || strings.HasSuffix(r, string(filepath.Separator)+"..") {
+		return filepath.Join(r, "..")
+	}
+	return filepath.Dir(r)
 }
 
 // dirs returns the directories whose entries are watched and the parent
@@ -1281,7 +1678,7 @@ func (w *Watcher) dirs() (entryDirs, parentDirs []string) {
 
 	parents := make(map[string]bool, len(w.roots))
 	for r := range w.roots {
-		p := filepath.Dir(r)
+		p := parentOf(r)
 		if _, listed := w.entries[p]; !listed {
 			parents[p] = true
 		}
@@ -1296,15 +1693,64 @@ func (w *Watcher) dirs() (entryDirs, parentDirs []string) {
 	return entryDirs, parentDirs
 }
 
+// rootDirs returns only the watched root directories (O(R) instead of all
+// discovered subdirectories) for tree-tracking recursive sources (FSEvents,
+// ReadDirectoryChangesW), avoiding O(D) Lstat work on every shape change.
+// When skipExistingDirParents is true (macOS createWatchRoot), parents of
+// existing directory roots are omitted so whole home/volume trees are not
+// subscribed. w.mu is held.
+func (w *Watcher) rootDirs(skipExistingDirParents bool) (entryDirs, parentDirs []string) {
+	entryDirs = make([]string, 0, len(w.roots))
+	parents := make(map[string]bool, len(w.roots))
+	for r := range w.roots {
+		if _, listed := w.entries[r]; listed {
+			entryDirs = append(entryDirs, r)
+			if skipExistingDirParents {
+				continue
+			}
+		}
+		p := parentOf(r)
+		if _, listed := w.entries[p]; !listed {
+			parents[p] = true
+		}
+	}
+	slices.Sort(entryDirs)
+	if len(parents) > 0 {
+		parentDirs = make([]string, 0, len(parents))
+		for p := range parents {
+			parentDirs = append(parentDirs, p)
+		}
+		slices.Sort(parentDirs)
+	}
+	return entryDirs, parentDirs
+}
+
 // relevant reports whether paths, as a source reported them, are worth a
 // scan, and which directories are to be listed again: one is watched, or
 // is not ignored and is in a directory whose entries are.
 func (w *Watcher) relevant(paths []string) (scan bool, relist map[string]bool) {
+	scan, relist, _ = w.relevantHints(paths)
+	return scan, relist
+}
+
+// relevantHints is relevant, also returning the deduplicated candidate
+// watched paths to stat in a targeted hint scan on large trees.
+func (w *Watcher) relevantHints(paths []string) (scan bool, relist map[string]bool, hints []string) {
 	addRelist := func(d string) {
 		if relist == nil {
 			relist = map[string]bool{}
 		}
 		relist[d] = true
+	}
+	var hintSet map[string]bool
+	addHint := func(p string) {
+		if hintSet == nil {
+			hintSet = make(map[string]bool, len(paths))
+		}
+		if !hintSet[p] {
+			hintSet[p] = true
+			hints = append(hints, p)
+		}
 	}
 	type candidate struct {
 		path string
@@ -1312,32 +1758,67 @@ func (w *Watcher) relevant(paths []string) (scan bool, relist map[string]bool) {
 	}
 	var maybe []candidate
 	noIgnore := w.o.Ignore == nil
+	caseInsensitiveOS := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 	w.mu.Lock()
+	var missingRoots []string
+	var fileRoots []string
+	for r := range w.roots {
+		fe := w.files[r]
+		if !fe.st.exist() {
+			missingRoots = append(missingRoots, r)
+		}
+		if caseInsensitiveOS && !fe.st.dir() {
+			fileRoots = append(fileRoots, r)
+		}
+	}
 	for _, p := range paths {
 		p = filepath.Clean(p)
 		if _, ok := w.files[p]; ok {
 			scan = true
+			addHint(p)
 			if _, listed := w.entries[p]; listed {
 				addRelist(p)
 			}
 			continue
 		}
-		parent := filepath.Dir(p)
+		parent := parentOf(p)
 		if _, listed := w.entries[parent]; listed {
 			if noIgnore {
 				scan = true
 				addRelist(parent)
+				addHint(parent)
 			} else {
 				maybe = append(maybe, candidate{path: p, root: w.rootForLocked(p)})
+			}
+			continue
+		}
+		// Check if p is an intermediate ancestor of a missing root that just
+		// appeared, or a case-variant of an explicit file root on macOS/Windows.
+		for _, r := range missingRoots {
+			if within(p, r) {
+				scan = true
+				addHint(r)
+				w.shape++
+				break
+			}
+		}
+		if len(fileRoots) > 0 {
+			base := filepath.Base(p)
+			for _, r := range fileRoots {
+				if parentOf(r) == parent && strings.EqualFold(filepath.Base(r), base) {
+					scan = true
+					addHint(r)
+					break
+				}
 			}
 		}
 	}
 	w.mu.Unlock()
 	if len(maybe) == 0 {
-		return scan, relist
+		return scan, relist, hints
 	}
 	ig := w.ignoreRules()
-	noGitIgnore := ig != nil && !ig.usesGit()
+	noGitIgnore := ig != nil && !ig.usesGit() && !ig.hasExtra()
 	for _, c := range maybe {
 		var ignored bool
 		if noGitIgnore {
@@ -1347,10 +1828,12 @@ func (w *Watcher) relevant(paths []string) (scan bool, relist map[string]bool) {
 		}
 		if !ignored {
 			scan = true
-			addRelist(filepath.Dir(c.path))
+			d := parentOf(c.path)
+			addRelist(d)
+			addHint(d)
 		}
 	}
-	return scan, relist
+	return scan, relist, hints
 }
 
 // short names up to three paths, for a trace.

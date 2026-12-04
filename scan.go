@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-var errNotRegular = errors.New("fswatch: not a regular file")
+var (
+	errNotRegular = errors.New("fswatch: not a regular file")
+	errTooLarge   = errors.New("fswatch: file exceeds Content.MaxSize")
+)
 
 const (
 	stampExist uint8 = 1 << iota
@@ -48,20 +51,51 @@ type pathGen struct {
 
 // readRegular reads f to EOF, pre-sizing the buffer from the fstat size
 // hint while capping the initial allocation against bogus or huge sizes.
-func readRegular(f *os.File, size int64) ([]byte, error) {
+// When maxSize > 0 and the file exceeds maxSize bytes, it returns errTooLarge.
+func readRegular(f *os.File, size, maxSize int64) ([]byte, error) {
+	if maxSize > 0 && size > maxSize {
+		return nil, errTooLarge
+	}
 	const maxHint = 16 << 20
 	capHint := 512
 	if size > 0 {
-		if size >= maxHint {
+		hint := size
+		if maxSize > 0 && hint > maxSize {
+			hint = maxSize
+		}
+		if hint >= maxHint {
 			capHint = maxHint + 1
 		} else {
-			capHint = int(size) + 1
+			capHint = int(hint) + 1
 		}
 	}
 	b := make([]byte, 0, capHint)
 	for {
+		if maxSize > 0 {
+			rem := maxSize - int64(len(b))
+			if int64(cap(b)-len(b)) > rem+1 {
+				// Bound single read to at most rem+1 bytes so we detect
+				// overflow without allocating past maxSize.
+				end := len(b) + int(rem) + 1
+				n, err := f.Read(b[len(b):end])
+				b = b[:len(b)+n]
+				if int64(len(b)) > maxSize {
+					return nil, errTooLarge
+				}
+				if err != nil {
+					if err == io.EOF {
+						err = nil
+					}
+					return b, err
+				}
+				continue
+			}
+		}
 		n, err := f.Read(b[len(b):cap(b)])
 		b = b[:len(b)+n]
+		if maxSize > 0 && int64(len(b)) > maxSize {
+			return nil, errTooLarge
+		}
 		if err != nil {
 			if err == io.EOF {
 				err = nil
@@ -97,8 +131,15 @@ type dirListing struct {
 // w.mu must NOT be held so Ignore callbacks (which may call Watcher.Len)
 // never deadlock and slow disk or git calls do not stall other operations.
 func (w *Watcher) scanDir(root, dir string) dirListing {
+	return w.scanDirCtx(context.Background(), root, dir)
+}
+
+func (w *Watcher) scanDirCtx(ctx context.Context, root, dir string) dirListing {
+	if ctx.Err() != nil {
+		return dirListing{}
+	}
 	if ig := w.ignoreRules(); ig != nil && ig.usesGit() {
-		return ig.scanDirsGit([]dirRoot{{dir: dir, root: root}})[0]
+		return ig.scanDirsGitCtx(ctx, []dirRoot{{dir: dir, root: root}})[0]
 	}
 	des, err := os.ReadDir(dir)
 	if err != nil {
@@ -138,15 +179,22 @@ func (w *Watcher) scanDir(root, dir string) dirListing {
 // scanDirs reads and filters dirs outside w.mu, batching git check-ignore
 // across all directories when *Ignore with Git enabled is in use.
 func (w *Watcher) scanDirs(dirs []dirRoot) []dirListing {
-	if len(dirs) == 0 {
+	return w.scanDirsCtx(context.Background(), dirs)
+}
+
+func (w *Watcher) scanDirsCtx(ctx context.Context, dirs []dirRoot) []dirListing {
+	if len(dirs) == 0 || ctx.Err() != nil {
 		return nil
 	}
 	if ig := w.ignoreRules(); ig != nil && ig.usesGit() {
-		return ig.scanDirsGit(dirs)
+		return ig.scanDirsGitCtx(ctx, dirs)
 	}
 	listings := make([]dirListing, len(dirs))
 	for i, dr := range dirs {
-		listings[i] = w.scanDir(dr.root, dr.dir)
+		if ctx.Err() != nil {
+			break
+		}
+		listings[i] = w.scanDirCtx(ctx, dr.root, dr.dir)
 	}
 	return listings
 }
@@ -167,18 +215,42 @@ func entriesEqual(a, b map[string]bool) bool {
 // schedule one follow-up re-list on a later poll/rescan tick, catching
 // entries created within the same coarse filesystem timestamp tick (such as
 // Windows' ~15.6ms timer granularity).
-const racyDirWindow = 50 * time.Millisecond
+const (
+	racyDirWindow      = 50 * time.Millisecond
+	readErrInitBackoff = 500 * time.Millisecond
+	readErrMaxBackoff  = 30 * time.Second
+)
+
+type readErrState struct {
+	msg       string
+	nextRetry time.Time
+	backoff   time.Duration
+}
 
 // applyDirListing records the outcome of scanDir(dir). On a non-ENOENT
 // ReadDir error (such as transient EACCES), any existing w.entries[dir] is
-// preserved so watched children are not falsely reported as removed.
-// w.mu is held.
-func (w *Watcher) applyDirListing(dir string, res dirListing) {
+// preserved so watched children are not falsely reported as removed, and a
+// backed-off retry is scheduled. dirStamp is the pre-ReadDir stamp when dir
+// is not yet registered in w.files. w.mu is held.
+func (w *Watcher) applyDirListing(dir string, res dirListing, dirStamp stamp) {
+	now := time.Now()
 	if res.err != nil {
 		msg := res.err.Error()
-		if w.readErrs[dir] != msg {
-			w.readErrs[dir] = msg
+		prev := w.readErrs[dir]
+		if prev.msg != msg {
 			w.queueLogf("reading %s: %v", dir, res.err)
+		}
+		backoff := prev.backoff * 2
+		if backoff < readErrInitBackoff {
+			backoff = readErrInitBackoff
+		}
+		if backoff > readErrMaxBackoff {
+			backoff = readErrMaxBackoff
+		}
+		w.readErrs[dir] = readErrState{
+			msg:       msg,
+			nextRetry: now.Add(backoff),
+			backoff:   backoff,
 		}
 		if _, existed := w.entries[dir]; !existed {
 			w.entries[dir] = nil
@@ -191,34 +263,69 @@ func (w *Watcher) applyDirListing(dir string, res dirListing) {
 		w.shape++
 	}
 	w.entries[dir] = res.entries
+	st := dirStamp
 	if fe, ok := w.files[dir]; ok && fe.st.dir() {
-		now := time.Now()
-		if age := now.Sub(fe.st.modTime()); age > -racyDirWindow && age < racyDirWindow {
+		st = fe.st
+	}
+	if st.dir() {
+		if age := now.Sub(st.modTime()); age > -racyDirWindow && age < racyDirWindow {
 			w.racyDirs[dir] = now.Add(racyDirWindow)
 		}
 	}
 }
 
-// takeRacyDirs pops directories whose racyDirWindow has elapsed so a
-// periodic poll/rescan re-lists them once more.
-func (w *Watcher) takeRacyDirs() map[string]bool {
+// takeDueDirs pops directories whose racyDirWindow has elapsed and collects
+// directories whose ReadDir error retry backoff has elapsed.
+func (w *Watcher) takeDueDirs() map[string]bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.racyDirs) == 0 {
+	if len(w.racyDirs) == 0 && len(w.readErrs) == 0 {
 		return nil
 	}
 	now := time.Now()
 	var due map[string]bool
+	add := func(dir string) {
+		if due == nil {
+			due = map[string]bool{}
+		}
+		due[dir] = true
+	}
 	for dir, after := range w.racyDirs {
 		if !now.Before(after) {
-			if due == nil {
-				due = map[string]bool{}
-			}
-			due[dir] = true
+			add(dir)
 			delete(w.racyDirs, dir)
 		}
 	}
+	for dir, st := range w.readErrs {
+		if !st.nextRetry.IsZero() && !now.Before(st.nextRetry) {
+			add(dir)
+			// Advance nextRetry so a single scan doesn't spin if dir isn't listed.
+			st.nextRetry = now.Add(st.backoff)
+			w.readErrs[dir] = st
+		}
+	}
 	return due
+}
+
+// nextDueDir returns the earliest scheduled retry time among racyDirs and readErrs.
+func (w *Watcher) nextDueDir() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var earliest time.Time
+	var ok bool
+	for _, t := range w.racyDirs {
+		if !ok || t.Before(earliest) {
+			earliest = t
+			ok = true
+		}
+	}
+	for _, st := range w.readErrs {
+		if !st.nextRetry.IsZero() && (!ok || st.nextRetry.Before(earliest)) {
+			earliest = st.nextRetry
+			ok = true
+		}
+	}
+	return earliest, ok
 }
 
 // addFileLocked registers a path in w.files with a fresh generation. w.mu is held.
@@ -347,19 +454,45 @@ func (w *Watcher) finishReconcileLocked(reach map[string]bool, needStat []string
 // and those that went with their last stamps. w.reconcileMu is held;
 // w.mu must NOT be held.
 func (w *Watcher) reconcile() (added []seenStamp, dropped map[string]stamp) {
+	return w.reconcileCtx(context.Background())
+}
+
+func (w *Watcher) reconcileCtx(ctx context.Context) (added []seenStamp, dropped map[string]stamp) {
 	w.mu.Lock()
 	frontier := w.missingDirsLocked()
 	w.mu.Unlock()
 
+	var dirStamps map[string]stamp
 	for len(frontier) > 0 {
-		listings := w.scanDirs(frontier)
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		// Stat each frontier directory BEFORE ReadDir so any entry created
+		// between ReadDir and registration moves the directory's mtime past
+		// its recorded stamp instead of being silently swallowed.
+		preStamps := make([]stamp, len(frontier))
+		for i, m := range frontier {
+			preStamps[i] = stat(m.dir)
+		}
+		listings := w.scanDirsCtx(ctx, frontier)
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		if dirStamps == nil {
+			dirStamps = make(map[string]stamp, len(frontier))
+		}
+		for i, m := range frontier {
+			if _, ok := dirStamps[m.dir]; !ok {
+				dirStamps[m.dir] = preStamps[i]
+			}
+		}
 
 		w.mu.Lock()
 		var next []dirRoot
 		var seenNext map[string]bool
 		for i, m := range frontier {
 			if _, ok := w.entries[m.dir]; !ok {
-				w.applyDirListing(m.dir, listings[i])
+				w.applyDirListing(m.dir, listings[i], preStamps[i])
 			}
 			if w.o.Recursive {
 				for e, sub := range w.entries[m.dir] {
@@ -384,6 +517,9 @@ func (w *Watcher) reconcile() (added []seenStamp, dropped map[string]stamp) {
 		frontier = next
 	}
 
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	w.mu.Lock()
 	reach, needStat := w.collectReconcileLocked()
 	if len(needStat) == 0 {
@@ -395,7 +531,14 @@ func (w *Watcher) reconcile() (added []seenStamp, dropped map[string]stamp) {
 
 	statted := make([]stamp, len(needStat))
 	for i, p := range needStat {
-		statted[i] = stat(p)
+		if i&63 == 0 && ctx.Err() != nil {
+			return nil, nil
+		}
+		if st, ok := dirStamps[p]; ok {
+			statted[i] = st
+		} else {
+			statted[i] = stat(p)
+		}
 	}
 
 	w.mu.Lock()
@@ -479,6 +622,9 @@ func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]boo
 		return Batch{}, 0, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Batch{}, 0, err
+	}
 	w.reconcileMu.Lock()
 	w.mu.Lock()
 	if ig := w.ignoreRules(); ig != nil {
@@ -491,7 +637,7 @@ func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]boo
 	subID := w.ignoreSub
 	w.mu.Unlock()
 	if reshape || len(toRelist) > 0 {
-		ds = w.relistDirs(toRelist, ds, reshape)
+		ds = w.relistDirsCtx(ctx, toRelist, ds, reshape)
 	}
 	w.reconcileMu.Unlock()
 	w.flushLogs()
@@ -507,13 +653,17 @@ func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]boo
 		}
 		w.mu.Unlock()
 		if len(allDirs) > 0 {
-			ds = w.relistDirs(allDirs, ds, true)
+			ds = w.relistDirsCtx(ctx, allDirs, ds, true)
 		}
 		w.reconcileMu.Unlock()
 		w.flushLogs()
 	}
 
 	b := Batch{Changes: w.judgeCtx(ctx, ds), At: at}
+	dur := time.Since(at)
+	w.mu.Lock()
+	w.lastScan = dur
+	w.mu.Unlock()
 	if w.o.Tracef != nil && len(b.Changes) > 0 {
 		w.tracef("scan: %d changed (%s)", len(b.Changes), short(b.Paths()))
 	}
@@ -521,6 +671,83 @@ func (w *Watcher) checkCtx(ctx context.Context, full bool, relist map[string]boo
 		return b, snapShape, err
 	}
 	return b, snapShape, nil
+}
+
+// checkHintsCtx performs a targeted O(k) scan of only hintPaths and relist
+// directories for large trees when notifications are active and a periodic
+// safety sweep is enabled. Returns needFull=true if ignore rules changed and
+// a full scan is required instead.
+func (w *Watcher) checkHintsCtx(ctx context.Context, hints []string, relist map[string]bool) (b Batch, needFull bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return Batch{}, false, err
+	}
+	at := time.Now()
+	seen := make([]seenStamp, 0, len(hints))
+	w.mu.Lock()
+	if ig := w.ignoreRules(); ig != nil && ig.generation() != w.ignoreGen {
+		w.mu.Unlock()
+		return Batch{}, true, nil
+	}
+	for _, p := range hints {
+		if fe, ok := w.files[p]; ok {
+			seen = append(seen, seenStamp{path: p, st: fe.st, gen: fe.gen})
+		}
+	}
+	w.mu.Unlock()
+
+	changed, err := w.changes(ctx, seen)
+	if err != nil {
+		return Batch{}, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Batch{}, false, err
+	}
+
+	w.reconcileMu.Lock()
+	w.mu.Lock()
+	if ig := w.ignoreRules(); ig != nil && ig.generation() != w.ignoreGen {
+		w.mu.Unlock()
+		w.reconcileMu.Unlock()
+		return Batch{}, true, nil
+	}
+	ds, toRelist, reshape := w.absorbLocked(changed, false, relist)
+	subID := w.ignoreSub
+	w.mu.Unlock()
+	if reshape || len(toRelist) > 0 {
+		ds = w.relistDirsCtx(ctx, toRelist, ds, reshape)
+	}
+	w.reconcileMu.Unlock()
+	w.flushLogs()
+
+	if ig := w.ignoreRules(); ig != nil && ig.usesGit() && hasGitIgnoreChange(ds) {
+		ig.resetFrom(subID)
+		w.reconcileMu.Lock()
+		w.mu.Lock()
+		w.ignoreGen = ig.generation()
+		allDirs := make(map[string]bool, len(w.entries))
+		for d := range w.entries {
+			allDirs[d] = true
+		}
+		w.mu.Unlock()
+		if len(allDirs) > 0 {
+			ds = w.relistDirsCtx(ctx, allDirs, ds, true)
+		}
+		w.reconcileMu.Unlock()
+		w.flushLogs()
+	}
+
+	b = Batch{Changes: w.judgeCtx(ctx, ds), At: at}
+	dur := time.Since(at)
+	w.mu.Lock()
+	w.lastScan = dur
+	w.mu.Unlock()
+	if w.o.Tracef != nil && len(b.Changes) > 0 {
+		w.tracef("hint scan: %d changed (%s)", len(b.Changes), short(b.Paths()))
+	}
+	if err := ctx.Err(); err != nil {
+		return b, false, err
+	}
+	return b, false, nil
 }
 
 func hasGitIgnoreChange(ds []delta) bool {
@@ -566,7 +793,7 @@ func (w *Watcher) changes(ctx context.Context, seen []seenStamp) ([]seenStamp, e
 				return nil, err
 			}
 		}
-		if s := stat(e.path); s != e.st {
+		if s, ok := statResult(e.path); ok && s != e.st {
 			changed = append(changed, seenStamp{path: e.path, st: s, gen: e.gen})
 		}
 	}
@@ -603,6 +830,10 @@ func (w *Watcher) absorbLocked(changed []seenStamp, full bool, relist map[string
 		}
 		if old.dir() != s.dir() {
 			reshape = true
+		} else if w.roots[p] && old.exist() != s.exist() {
+			// A missing file root appeared (or vanished); trigger rewatch so
+			// its parent directory gets an OS watch if it was missing before.
+			w.shape++
 		}
 		if s.dir() {
 			if _, listed := w.entries[p]; listed {
@@ -618,13 +849,23 @@ func (w *Watcher) absorbLocked(changed []seenStamp, full bool, relist map[string
 	return ds, toRelist, reshape
 }
 
-// relistDirs lists the named directories again outside w.mu, reconciles
-// the set with what is on disk now when any directory listing changed or
-// reshape is true, and appends what appeared or went.
+// relistDirs lists the named directories again outside w.mu. When reshape is
+// false and only non-directory entries changed, it applies the diff
+// incrementally in O(|changed dir entries|) instead of running a full-tree
+// reconcile under w.mu.
 // w.reconcileMu is held; w.mu must NOT be held.
 func (w *Watcher) relistDirs(relist map[string]bool, ds []delta, reshape bool) []delta {
-	needReconcile := reshape
+	return w.relistDirsCtx(context.Background(), relist, ds, reshape)
+}
+
+func (w *Watcher) relistDirsCtx(ctx context.Context, relist map[string]bool, ds []delta, reshape bool) []delta {
+	needFullReconcile := reshape
+	var incAdded []string
+	var incRemoved []string
 	if len(relist) > 0 {
+		if ctx.Err() != nil {
+			return ds
+		}
 		w.mu.Lock()
 		dirs := make([]dirRoot, 0, len(relist))
 		for d := range relist {
@@ -634,7 +875,10 @@ func (w *Watcher) relistDirs(relist map[string]bool, ds []delta, reshape bool) [
 		}
 		w.mu.Unlock()
 
-		listings := w.scanDirs(dirs)
+		listings := w.scanDirsCtx(ctx, dirs)
+		if ctx.Err() != nil {
+			return ds
+		}
 
 		w.mu.Lock()
 		for i, dr := range dirs {
@@ -642,17 +886,111 @@ func (w *Watcher) relistDirs(relist map[string]bool, ds []delta, reshape bool) [
 			if !listed {
 				continue
 			}
-			if !needReconcile && (listings[i].err != nil || !entriesEqual(oldEnts, listings[i].entries)) {
-				needReconcile = true
+			res := listings[i]
+			if res.err != nil {
+				w.applyDirListing(dr.dir, res, stamp{})
+				continue
 			}
-			w.applyDirListing(dr.dir, listings[i])
+			if !needFullReconcile && !entriesEqual(oldEnts, res.entries) {
+				// Check whether only non-directory entries changed.
+				dirChanged := false
+				var dirAdded, dirRemoved []string
+				for p, sub := range res.entries {
+					oldSub, existed := oldEnts[p]
+					if !existed {
+						if sub {
+							dirChanged = true
+							break
+						}
+						if _, tracked := w.files[p]; !tracked {
+							dirAdded = append(dirAdded, p)
+						}
+					} else if oldSub != sub {
+						dirChanged = true
+						break
+					}
+				}
+				if !dirChanged {
+					for p, oldSub := range oldEnts {
+						if _, still := res.entries[p]; !still {
+							if oldSub {
+								dirChanged = true
+								break
+							}
+							dirRemoved = append(dirRemoved, p)
+						}
+					}
+				}
+				if dirChanged {
+					needFullReconcile = true
+				} else {
+					incAdded = append(incAdded, dirAdded...)
+					incRemoved = append(incRemoved, dirRemoved...)
+				}
+			}
+			w.applyDirListing(dr.dir, res, stamp{})
 		}
 		w.mu.Unlock()
 	}
-	if !needReconcile {
-		return ds
+	if !needFullReconcile {
+		if len(incAdded) == 0 && len(incRemoved) == 0 {
+			return ds
+		}
+		var statted []stamp
+		if len(incAdded) > 0 {
+			statted = make([]stamp, len(incAdded))
+			for i, p := range incAdded {
+				statted[i] = stat(p)
+			}
+		}
+		var added []seenStamp
+		var dropped map[string]stamp
+		w.mu.Lock()
+		for i, p := range incAdded {
+			if _, ok := w.files[p]; ok {
+				continue
+			}
+			ents := w.entries[filepath.Dir(p)]
+			if ents == nil {
+				continue
+			}
+			if _, ok := ents[p]; !ok {
+				continue
+			}
+			st := statted[i]
+			gen := w.addFileLocked(p, st)
+			added = append(added, seenStamp{path: p, st: st, gen: gen})
+		}
+		for _, p := range incRemoved {
+			if w.roots[p] {
+				continue
+			}
+			if ents := w.entries[filepath.Dir(p)]; ents != nil {
+				if _, ok := ents[p]; ok {
+					continue
+				}
+			}
+			fe, ok := w.files[p]
+			if !ok {
+				continue
+			}
+			if dropped == nil {
+				dropped = map[string]stamp{}
+			}
+			dropped[p] = fe.st
+			delete(w.files, p)
+			delete(w.sums, p)
+		}
+		w.compact()
+		w.mu.Unlock()
+		for _, a := range added {
+			if a.st.exist() {
+				ds = append(ds, delta{path: a.path, old: stamp{}, new: a.st, gen: a.gen})
+			}
+		}
+		return w.dropDeltas(ds, dropped)
 	}
-	added, dropped := w.reconcile()
+	added, dropped := w.reconcileCtx(ctx)
 	for _, a := range added {
 		if a.st.exist() {
 			ds = append(ds, delta{path: a.path, old: stamp{}, new: a.st, gen: a.gen})
@@ -739,7 +1077,12 @@ func (w *Watcher) judgeCtx(ctx context.Context, ds []delta) []Event {
 	ds = foldDeltas(ds)
 	evs, looks := w.eventsOf(ds)
 	w.steady(ctx, looks)
+	canceled := ctx.Err() != nil
 	for i := range looks {
+		if canceled && !looks[i].done {
+			w.rollbackLook(&looks[i])
+			continue
+		}
 		if ev, ok := w.settled(&looks[i]); ok {
 			evs = append(evs, ev)
 		}
@@ -748,24 +1091,38 @@ func (w *Watcher) judgeCtx(ctx context.Context, ds []delta) []Event {
 	return w.filtered(dedupEvents(evs))
 }
 
+// rollbackLook restores w.files[l.d.path] to its pre-scan stamp when steady
+// is interrupted by context cancellation before the file settled, preserving
+// w.sums so the next scan can judge Content and emptiness accurately.
+func (w *Watcher) rollbackLook(l *look) {
+	w.mu.Lock()
+	if fe, watched := w.files[l.d.path]; watched && fe.gen == l.d.gen {
+		w.files[l.d.path] = fileEntry{st: l.d.old, gen: fe.gen}
+	}
+	w.mu.Unlock()
+}
+
 // eventsOf says what each delta became: an event for a path made,
 // written, or removed, a removal or directory transition also dropping
 // the sum held of it, and, for a file written, a look, to be watched
 // until it holds still.
 func (w *Watcher) eventsOf(ds []delta) (evs []Event, looks []look) {
+	hasContent := w.hasContent()
 	for _, d := range ds {
 		ev, ok := d.event()
 		if !ok {
 			continue
 		}
 		if ev.Op == Remove || ev.Dir {
-			w.mu.Lock()
-			delete(w.sums, d.path)
-			w.mu.Unlock()
+			if hasContent {
+				w.mu.Lock()
+				delete(w.sums, d.path)
+				w.mu.Unlock()
+			}
 			evs = append(evs, ev)
 			continue
 		}
-		content := d.new.regular() && w.contentMatches(d.path)
+		content := hasContent && d.new.regular() && w.contentMatches(d.path)
 		looks = append(looks, look{ev: ev, d: d, content: content, prev: d.new})
 	}
 	return evs, looks
@@ -787,6 +1144,8 @@ func (d delta) event() (Event, bool) {
 		return Event{}, false // a directory's entries changed, which they say
 	case d.new.dir():
 		ev.Op, ev.Dir = Create, true // file replaced by a directory
+	case d.old.dir():
+		ev.Op, ev.Dir = Create, false // directory replaced by a file
 	default:
 		ev.Op, ev.Dir = Write, false
 	}
@@ -882,7 +1241,14 @@ func (w *Watcher) lookOnce(l *look) {
 			l.done = true
 			return
 		}
-		data, err := readFile(l.d.path)
+		maxSize := w.o.Content.MaxSize
+		if maxSize > 0 && before.size > maxSize {
+			l.prev = before
+			l.data = nil
+			l.done = true
+			return
+		}
+		data, err := readFile(l.d.path, maxSize)
 		after := stat(l.d.path)
 		l.prev = after
 		switch {
@@ -1001,22 +1367,51 @@ func (w *Watcher) fingerprint(targets []pathGen) {
 		return
 	}
 	w.bgMu.Lock()
-	w.bg.Add(1)
+	if w.bgStop == nil {
+		w.bgStop = make(chan struct{})
+	}
+	stop := w.bgStop
+	w.bgActive++
 	w.bgMu.Unlock()
+	maxSize := w.o.Content.MaxSize
 	go func() {
-		defer w.bg.Done()
+		defer func() {
+			w.bgMu.Lock()
+			w.bgActive--
+			if w.bgActive == 0 {
+				w.bgCond.Broadcast()
+			}
+			w.bgMu.Unlock()
+		}()
 		for _, t := range files {
-			before := stat(t.path)
-			if !before.exist() || !before.regular() {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w.mu.Lock()
+			fe, watched := w.files[t.path]
+			_, hasSum := w.sums[t.path]
+			w.mu.Unlock()
+			if !watched || fe.gen != t.gen || hasSum {
 				continue
 			}
-			src, err := readFile(t.path)
+			before := stat(t.path)
+			if !before.exist() || !before.regular() || (maxSize > 0 && before.size > maxSize) {
+				continue
+			}
+			src, err := readFile(t.path, maxSize)
 			if err != nil || stat(t.path) != before {
 				continue
 			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			sum := w.contentSum(t.path, src)
 			w.mu.Lock()
-			fe, watched := w.files[t.path]
+			fe, watched = w.files[t.path]
 			if _, ok := w.sums[t.path]; watched && fe.gen == t.gen && !ok {
 				w.sums[t.path] = fileSum{before, sum}
 			}

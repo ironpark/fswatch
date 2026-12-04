@@ -1,14 +1,23 @@
 package fswatch
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+)
+
+var (
+	_ source         = (*fsevents)(nil)
+	_ parentWatcher  = (*fsevents)(nil)
+	_ treeRootSource = (*fsevents)(nil)
 )
 
 // On macOS the source is FSEvents, called through purego so that a
@@ -150,23 +159,33 @@ func fsCallback(_ uintptr, info uintptr, n uintptr, paths, flags, _ unsafe.Point
 
 	s.rmu.Lock()
 	real := s.real
+	directOnly := s.directOnly
 	s.rmu.Unlock()
 
 	var matched []string
 	signaled := false
 	s.queue.mu.Lock()
 	for i, p := range ps {
+		if fl[i]&eventRootChanged != 0 {
+			s.needRecreate.Store(true)
+		}
 		if fl[i]&eventRescan != 0 {
 			s.queue.all = true
+			s.queue.allFlag.Store(true)
 			signaled = true
 			continue
 		}
+		if s.queue.all {
+			continue
+		}
 		path := cString(p)
-		matched = appendGiven(matched[:0], real, path)
+		matched = appendGivenFiltered(matched[:0], real, directOnly, path)
 		for _, g := range matched {
 			s.queue.pushLocked(g)
 		}
-		signaled = true
+		if len(matched) > 0 {
+			signaled = true
+		}
 	}
 	s.queue.mu.Unlock()
 	if signaled {
@@ -190,31 +209,62 @@ func cString(p *byte) string {
 // change.
 type fsevents struct {
 	queue
-	key uintptr
+	key          uintptr
+	recursive    bool
+	needRecreate atomic.Bool
 
-	mu     sync.Mutex // held while the stream is replaced
-	stream uintptr
-	roots  []string
+	mu          sync.Mutex // held while the stream is replaced
+	stream      uintptr
+	roots       []string
+	lastDirs    []string
+	lastParents []string
 
 	// The callback reads real under its own lock, never under mu: a
 	// stream may wait for its callback to return while it stops.
 	rmu sync.Mutex
-	// real maps a root as FSEvents names it, with symbolic links
-	// resolved (/private/var for /var), to the root as given.
+	// real maps a root as FSEvents names it, with symbolic links and
+	// filesystem case resolved (/private/var for /var), to the root as given.
 	real [][2]string
+	// directOnly marks entries of real (parallel slice) that only accept
+	// events on the directory itself or its direct children, preventing
+	// unrelated sibling subtrees under parent-only roots from waking the watcher.
+	directOnly []bool
 }
 
-func newSource(bool, func(string) bool) (source, error) {
+func newSource(recursive bool, _ func(string) bool) (source, error) {
 	if err := loadFSEvents(); err != nil {
 		return nil, fmt.Errorf("FSEvents: %w", err)
 	}
-	s := &fsevents{queue: newQueue()}
+	s := &fsevents{queue: newQueue(), recursive: recursive}
 	fse.mu.Lock()
 	fse.next++
 	s.key = fse.next
 	fse.streams[s.key] = s
 	fse.mu.Unlock()
 	return s, nil
+}
+
+func (s *fsevents) watchesSubtrees() bool             { return s.recursive }
+func (s *fsevents) watchesExistingRootDeletion() bool { return true }
+
+// take returns queued notifications, recreating the FSEvents stream if a
+// prior eventRootChanged invalidated s.real (such as a retargeted symlink
+// or replaced root).
+func (s *fsevents) take() ([]string, bool, error) {
+	paths, all, err := s.queue.take()
+	if s.needRecreate.Swap(false) {
+		s.mu.Lock()
+		dirs := slices.Clone(s.lastDirs)
+		parents := slices.Clone(s.lastParents)
+		hasStream := s.stream != 0
+		s.mu.Unlock()
+		if hasStream {
+			if rerr := s.watchDirs(dirs, parents, true); rerr != nil && err == nil {
+				err = rerr
+			}
+		}
+	}
+	return paths, all, err
 }
 
 // given rewrites path, as FSEvents reports it, to every matching root as
@@ -241,14 +291,165 @@ func appendGiven(out []string, real [][2]string, path string) []string {
 	return out
 }
 
+func appendGivenFiltered(out []string, real [][2]string, directOnly []bool, path string) []string {
+	matchedAny := false
+	for i, r := range real {
+		if !within(r[0], path) {
+			continue
+		}
+		matchedAny = true
+		if i < len(directOnly) && directOnly[i] && path != r[0] && filepath.Dir(path) != r[0] {
+			continue
+		}
+		p := filepath.Join(r[1], path[len(r[0]):])
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if !matchedAny {
+		return append(out, path)
+	}
+	return out
+}
+
+// canonicalDarwinPath resolves symlinks, APFS/HFS+ canonical casing, and
+// Unicode normalization for path (or its longest existing ancestor) using
+// fcntl(F_GETPATH), falling back to evalExistingSymlinks if inaccessible.
+func canonicalDarwinPath(path string) string {
+	var tail []string
+	for cur := path; ; {
+		if rp, ok := getDarwinPath(cur); ok {
+			for i := len(tail) - 1; i >= 0; i-- {
+				rp = filepath.Join(rp, tail[i])
+			}
+			return rp
+		}
+		if rp, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				rp = filepath.Join(rp, tail[i])
+			}
+			return rp
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func getDarwinPath(p string) (string, bool) {
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", false
+	}
+	defer syscall.Close(fd)
+	var buf [1024]byte // MAXPATHLEN on macOS
+	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), uintptr(syscall.F_GETPATH), uintptr(unsafe.Pointer(&buf[0])))
+	if errno != 0 {
+		return "", false
+	}
+	if i := bytes.IndexByte(buf[:], 0); i >= 0 {
+		return string(buf[:i]), true
+	}
+	return "", false
+}
+
 func (s *fsevents) watch(dirs []string) error {
-	rs := roots(dirs)
+	return s.watchDirs(dirs, nil, false)
+}
+
+func (s *fsevents) watchWithParents(dirs, parents []string) error {
+	return s.watchDirs(dirs, parents, false)
+}
+
+func (s *fsevents) watchDirs(dirs, parents []string, force bool) error {
+	var entryRoots []string
+	if s.recursive {
+		entryRoots = roots(dirs)
+	} else {
+		entryRoots = make([]string, 0, len(dirs))
+		for _, d := range dirs {
+			if d != "" {
+				entryRoots = append(entryRoots, filepath.Clean(d))
+			}
+		}
+		slices.Sort(entryRoots)
+		entryRoots = slices.Compact(entryRoots)
+	}
+	// Keep parent-only dirs that are not already covered by a recursive entry root.
+	var parentRoots []string
+	if len(parents) > 0 {
+		pClean := make([]string, 0, len(parents))
+		for _, p := range parents {
+			if p == "" {
+				continue
+			}
+			p = filepath.Clean(p)
+			covered := false
+			if s.recursive {
+				for _, er := range entryRoots {
+					if within(er, p) {
+						covered = true
+						break
+					}
+				}
+			} else {
+				_, covered = slices.BinarySearch(entryRoots, p)
+			}
+			if !covered {
+				pClean = append(pClean, p)
+			}
+		}
+		slices.Sort(pClean)
+		parentRoots = slices.Compact(pClean)
+	}
+
+	allRoots := make([]string, 0, len(entryRoots)+len(parentRoots))
+	allRoots = append(allRoots, entryRoots...)
+	allRoots = append(allRoots, parentRoots...)
+	rs := roots(allRoots)
+
+	type realItem struct {
+		real       string
+		given      string
+		directOnly bool
+	}
+
+	// Build mapping entries for every entryRoot (recursive if s.recursive,
+	// else directOnly) and every parentRoot (always directOnly).
+	// Because rs may collapse a child into a parentRoot, keep explicit
+	// mappings for both so appendGivenFiltered passes recursive entries
+	// below entryRoots while filtering unrelated siblings under parentRoots.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slices.Equal(rs, s.roots) && s.stream != 0 {
+	if !force && !s.needRecreate.Load() && slices.Equal(rs, s.roots) && slices.Equal(dirs, s.lastDirs) && slices.Equal(parents, s.lastParents) && s.stream != 0 {
 		return nil
 	}
-	var real [][2]string
+	s.needRecreate.Store(false)
+
+	var items []realItem
+	addMapping := func(r string, direct bool) {
+		if strings.IndexByte(r, 0) >= 0 {
+			return
+		}
+		abs := r
+		if !filepath.IsAbs(r) {
+			if a, err := filepath.Abs(r); err == nil {
+				abs = a
+			}
+		}
+		rp := canonicalDarwinPath(abs)
+		items = append(items, realItem{real: rp, given: r, directOnly: direct})
+	}
+	for _, r := range entryRoots {
+		addMapping(r, !s.recursive)
+	}
+	for _, r := range parentRoots {
+		addMapping(r, true)
+	}
+
 	strs := make([]uintptr, 0, len(rs))
 	defer func() {
 		for _, c := range strs {
@@ -265,30 +466,37 @@ func (s *fsevents) watch(dirs []string) error {
 				abs = a
 			}
 		}
-		rp := evalExistingSymlinks(abs)
-		real = append(real, [2]string{rp, r})
 		c := fse.cfString(0, abs, cfStringEncodingUTF8)
 		if c == 0 {
 			return fmt.Errorf("FSEvents: cannot make a string of %s", r)
 		}
 		strs = append(strs, c)
 	}
-	slices.SortFunc(real, func(a, b [2]string) int {
-		if d := len(b[0]) - len(a[0]); d != 0 {
+	slices.SortFunc(items, func(a, b realItem) int {
+		if d := len(b.real) - len(a.real); d != 0 {
 			return d
 		}
-		if c := strings.Compare(a[0], b[0]); c != 0 {
+		if c := strings.Compare(a.real, b.real); c != 0 {
 			return c
 		}
-		return strings.Compare(a[1], b[1])
+		return strings.Compare(a.given, b.given)
 	})
+	real := make([][2]string, len(items))
+	directOnly := make([]bool, len(items))
+	for i, it := range items {
+		real[i] = [2]string{it.real, it.given}
+		directOnly[i] = it.directOnly
+	}
 	s.rmu.Lock()
 	prevReal := s.real
+	prevDirect := s.directOnly
 	s.real = real
+	s.directOnly = directOnly
 	s.rmu.Unlock()
 	restoreReal := func() {
 		s.rmu.Lock()
 		s.real = prevReal
+		s.directOnly = prevDirect
 		s.rmu.Unlock()
 	}
 	var stream uintptr
@@ -319,6 +527,8 @@ func (s *fsevents) watch(dirs []string) error {
 		stopStream(s.stream)
 	}
 	s.stream, s.roots = stream, rs
+	s.lastDirs = slices.Clone(dirs)
+	s.lastParents = slices.Clone(parents)
 	return nil
 }
 

@@ -46,7 +46,9 @@ type Tree struct {
 // TreeBatch is the directories of a [Tree] where changes occurred.
 type TreeBatch struct {
 	// Dirs are the directories of the set below which changes occurred,
-	// sorted, each once, as given to [Tree.Add] or [Tree.Set].
+	// sorted, each once, as given to [Tree.Add] or [Tree.Set]. When
+	// watched directories are nested, a change is attributed to the most
+	// specific containing root.
 	Dirs []string
 	// At is when the first of them was noticed.
 	At time.Time
@@ -69,14 +71,24 @@ type TreeOptions struct {
 	Ignore Ignorer
 	// Settle is how long the tree gathers what the system reports before
 	// it tells of it, so that a build or a checkout writing thousands of
-	// files is told of once. Zero is [DefaultTreeSettle]; a negative
-	// duration reports at once without settling.
+	// files is told of once. Zero is [DefaultTreeSettle]; [Disabled] (or
+	// any negative duration) reports at once without settling.
 	Settle time.Duration
 	// MaxDirs bounds the directories a Tree watches on Linux, one inotify
 	// watch each; past it, Run returns [ErrUnwatched]. Zero or negative
 	// is [DefaultTreeMaxDirs]. Elsewhere the system follows a tree whole
 	// and it is not counted.
 	MaxDirs int
+	// Logf, when set, is told notable events such as watch errors. It may
+	// be called from multiple goroutines.
+	Logf func(format string, args ...any)
+	// Tracef, when set, is told decisions the tree makes. It may be called
+	// from multiple goroutines.
+	Tracef func(format string, args ...any)
+	// OnReady, when set, is called once Run has installed its watches and is
+	// ready to report changes. It is not called if Run exits early or fails
+	// with [ErrUnwatched].
+	OnReady func()
 }
 
 // The defaults of [TreeOptions].
@@ -94,6 +106,7 @@ var ErrUnwatched = errors.New("fswatch: the system cannot follow these directori
 // NewTree returns a tree watcher of nothing yet; [Tree.Add] or [Tree.Set]
 // gives it directories.
 func NewTree(opts TreeOptions) *Tree {
+	opts.Ignore = normalizeIgnorer(opts.Ignore)
 	if opts.Settle == 0 {
 		opts.Settle = DefaultTreeSettle
 	}
@@ -118,9 +131,15 @@ func (t *Tree) Add(dirs ...string) {
 		}
 	}
 	slices.Sort(rs)
-	t.roots = slices.Compact(rs)
+	rs = slices.Compact(rs)
+	changed := !slices.Equal(rs, t.roots)
+	if changed {
+		t.roots = rs
+	}
 	t.mu.Unlock()
-	t.notifyChanged()
+	if changed {
+		t.notifyChanged()
+	}
 }
 
 // Remove stops following dirs. Empty strings are ignored. It may be
@@ -142,15 +161,20 @@ func (t *Tree) Remove(dirs ...string) {
 			rs = append(rs, r)
 		}
 	}
-	t.roots = rs
+	changed := len(rs) != len(t.roots)
+	if changed {
+		t.roots = rs
+	}
 	t.mu.Unlock()
-	t.notifyChanged()
+	if changed {
+		t.notifyChanged()
+	}
 }
 
-// Set makes dirs the directories whose trees are followed. Empty strings
-// are ignored. It may be called from any goroutine, before Run or while
-// it runs.
-func (t *Tree) Set(dirs []string) {
+// Set makes dirs the directories whose trees are followed and returns
+// those newly added, sorted. Empty strings are ignored. It may be called
+// from any goroutine, before Run or while it runs.
+func (t *Tree) Set(dirs []string) (added []string) {
 	rs := make([]string, 0, len(dirs))
 	for _, d := range dirs {
 		if d != "" {
@@ -160,16 +184,46 @@ func (t *Tree) Set(dirs []string) {
 	slices.Sort(rs)
 	rs = slices.Compact(rs)
 	t.mu.Lock()
-	t.roots = rs
+	for _, r := range rs {
+		if _, ok := slices.BinarySearch(t.roots, r); !ok {
+			added = append(added, r)
+		}
+	}
+	changed := !slices.Equal(rs, t.roots)
+	if changed {
+		t.roots = rs
+	}
 	t.mu.Unlock()
-	t.notifyChanged()
+	if changed {
+		t.notifyChanged()
+	}
+	return added
 }
 
-// Len returns the number of directories currently in the set.
+// Len returns the number of root directories currently in the set.
 func (t *Tree) Len() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return len(t.roots)
+}
+
+// Roots returns a sorted copy of the root directories currently in the set.
+func (t *Tree) Roots() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.roots)
+}
+
+func (t *Tree) logf(format string, args ...any) {
+	if t.o.Logf != nil {
+		t.o.Logf(format, args...)
+	}
+}
+
+func (t *Tree) tracef(format string, args ...any) {
+	if t.o.Tracef != nil {
+		t.o.Tracef(format, args...)
+	}
 }
 
 func (t *Tree) notifyChanged() {
@@ -182,6 +236,12 @@ func (t *Tree) notifyChanged() {
 // Ready returns a channel that is closed once [Tree.Run] has installed
 // its watches and is ready to report changes, or when Run returns early.
 // Once Run has returned, Ready returns a new channel for the next Run.
+//
+// Callers waiting on Ready should capture the channel before starting
+// Run and select alongside ctx.Done() (or Run's return), so an early
+// failure such as [ErrUnwatched] before Ready is called cannot observe
+// the next Run's unclosed channel. For a callback invoked only on
+// successful startup, set [TreeOptions.OnReady].
 func (t *Tree) Ready() <-chan struct{} {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -241,6 +301,13 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	}
+	if bs, ok := src.(batchSkipper); ok {
+		if ig := t.ignoreRules(); ig != nil && ig.usesGit() {
+			bs.setSkipBatch(func(dirs []string) []bool {
+				return ig.ignoredDirsBatch(t.rootFor, dirs)
+			})
+		}
+	}
 	defer src.close()
 
 	l := &treeLoop{t: t, src: src, pending: map[string]bool{}, ignoreSub: ignoreSub}
@@ -259,6 +326,9 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 		return err
 	}
 	t.markReady()
+	if t.o.OnReady != nil {
+		t.o.OnReady()
+	}
 	for {
 		send, batch := l.sendable(out)
 		var err error
@@ -346,11 +416,12 @@ func (l *treeLoop) rewatch() error {
 	return nil
 }
 
-// sendable is the channel and batch to send: what changed and is not sent
-// yet, once the settle time is over, else a nil channel that is never
-// ready.
+// sendable is the channel and batch to send: what already settled and is
+// waiting to be delivered, else a nil channel that is never ready. Sending
+// already-settled roots is not blocked by a subsequent settle timer for
+// newer wakes, matching Watcher's outbox behavior.
 func (l *treeLoop) sendable(out chan<- TreeBatch) (chan<- TreeBatch, TreeBatch) {
-	if l.settle != nil || len(l.pending) == 0 {
+	if len(l.pending) == 0 {
 		return nil, TreeBatch{}
 	}
 	if l.dirty || len(l.cached.Dirs) == 0 {
@@ -385,8 +456,10 @@ func (l *treeLoop) onSettle() error {
 	now := time.Now()
 	switch {
 	case err != nil:
+		l.t.logf("tree source error: %v", err)
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	case all:
+		l.t.tracef("tree: system lost events; marking all %d roots", len(l.roots))
 		if ig := l.t.ignoreRules(); ig != nil && ig.usesGit() {
 			ig.resetFrom(l.ignoreSub)
 			if err := l.rewatch(); err != nil {
@@ -416,14 +489,23 @@ func (l *treeLoop) onSettle() error {
 			}
 		}
 		for _, p := range paths {
-			if r, ok := l.t.rootOf(l.roots, p); ok {
+			if len(l.pending) == len(l.roots) {
+				break
+			}
+			if p == "" {
+				continue
+			}
+			clean := filepath.Clean(p)
+			best := bestRoot(l.roots, clean)
+			if best == "" || l.pending[best] {
+				continue
+			}
+			if r, ok := l.t.rootOfCleaned(best, clean); ok {
 				if l.at.IsZero() {
 					l.at = now
 				}
-				if !l.pending[r] {
-					l.pending[r] = true
-					l.dirty = true
-				}
+				l.pending[r] = true
+				l.dirty = true
 			}
 		}
 	}
@@ -494,18 +576,20 @@ func (t *Tree) gitIgnoreAffects(ig *Ignore, roots []string, path string) bool {
 	if best == "" {
 		return false
 	}
-	target := path
-	targetIsDir := false
-	if filepath.Base(target) != ".gitignore" {
+	// Check the directory holding the rules file (not the rules file itself)
+	// so a .gitignore that ignores itself still triggers cache reset.
+	var dir string
+	if filepath.Base(path) == ".gitignore" {
+		dir = filepath.Dir(path)
+	} else {
 		// .git/info/exclude: check the directory containing .git, since
 		// ".git" itself is typically in fixed Patterns.
-		target = filepath.Dir(filepath.Dir(filepath.Dir(target)))
-		targetIsDir = true
+		dir = filepath.Dir(filepath.Dir(filepath.Dir(path)))
 	}
-	if target == best {
+	if dir == best || !within(best, dir) {
 		return true
 	}
-	return !ig.ignoreBelow(best, target, targetIsDir)
+	return !ig.ignoreBelow(best, dir, true)
 }
 
 // rootOf is the directory of roots path is below, unless it is ignored,
@@ -519,10 +603,14 @@ func (t *Tree) rootOf(roots []string, path string) (string, bool) {
 	if best == "" {
 		return "", false
 	}
+	return t.rootOfCleaned(best, path)
+}
+
+func (t *Tree) rootOfCleaned(best, path string) (string, bool) {
 	if path == best || t.o.Ignore == nil {
 		return best, true
 	}
-	if ig := t.ignoreRules(); ig != nil && !ig.usesGit() {
+	if ig := t.ignoreRules(); ig != nil && !ig.usesGit() && !ig.hasExtra() {
 		if ig.matchNoGitBelow(best, path) {
 			return "", false
 		}
@@ -548,7 +636,11 @@ func (t *Tree) rootOf(roots []string, path string) (string, bool) {
 			break
 		}
 		end := i + sep
-		if t.ignoredBelow(best, path[:end], true) {
+		seg := path[:end]
+		// Pass isDir=true for intermediate directories (including removed ones
+		// per TreeOptions.Ignore), except when seg is an existing symlink so
+		// git check-ignore does not reject "link/" with exit 128.
+		if t.ignoredBelow(best, seg, !isSymlink(seg)) {
 			return "", false
 		}
 		i = end + 1
@@ -586,4 +678,11 @@ func (t *Tree) ignoredBelow(root, path string, isDir bool) bool {
 // maxDirs.
 type treeSource interface {
 	watchTrees(roots []string, maxDirs int) error
+}
+
+// A batchSkipper is an optional source capability (implemented by Linux
+// inotify) that lets Tree batch git check-ignore queries across an entire
+// BFS level of candidate directories instead of running git per parent.
+type batchSkipper interface {
+	setSkipBatch(fn func(dirs []string) []bool)
 }

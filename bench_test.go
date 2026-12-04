@@ -159,7 +159,7 @@ func BenchmarkReadFile1MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		data, err := readFile(p)
+		data, err := readFile(p, 0)
 		if err != nil || len(data) != 1<<20 {
 			b.Fatalf("readFile: %d, %v", len(data), err)
 		}

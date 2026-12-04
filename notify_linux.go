@@ -2,6 +2,7 @@ package fswatch
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"unsafe"
 )
 
 // On Linux the source is inotify, which watches one directory at a time:
@@ -51,18 +51,21 @@ type wdInfo struct {
 	dir   string
 	id    dirID
 	hasID bool
+	seq   uint64
 }
 
 func statDirID(dir string) (dirID, bool) {
-	fi, err := os.Stat(dir)
-	if err != nil {
+	var st syscall.Stat_t
+	for {
+		err := syscall.Stat(dir, &st)
+		if err == nil {
+			return dirID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+		}
+		if err == syscall.EINTR {
+			continue
+		}
 		return dirID{}, false
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return dirID{}, false
-	}
-	return dirID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
 }
 
 type inotify struct {
@@ -70,8 +73,14 @@ type inotify struct {
 	f         *os.File
 	recursive bool
 	skip      func(path string) bool
+	skipBatch func(paths []string) []bool
 	closing   atomic.Bool
 	done      chan struct{} // closed when the reader returns
+
+	rebuildMu   sync.Mutex
+	rebuildCh   chan struct{}
+	rebuildStop chan struct{}
+	rebuildWG   sync.WaitGroup
 
 	addWatchFn func(dir string) (int, error)
 	rmWatchFn  func(wd int32)
@@ -79,9 +88,12 @@ type inotify struct {
 	mu      sync.Mutex
 	wds     map[int32][]wdInfo // a watch's directories and identities (multiple aliases may share one wd)
 	dirs    map[string]int32   // a directory's watch
-	asked   map[string]bool    // directories explicitly watched (recursive when s.recursive)
-	parents map[string]bool    // root-parent directories watched non-recursively
-	maxDirs int                // if > 0, upper bound on watched directories
+	dirSeq  map[string]uint64  // registration generation per dir
+	nextSeq uint64
+	asked   map[string]bool // directories explicitly watched (recursive when s.recursive)
+	parents map[string]bool // root-parent directories watched non-recursively
+	maxDirs int             // if > 0, upper bound on watched directories
+	isTree  bool            // true when configured via watchTrees (Tree mode)
 }
 
 func newSource(recursive bool, skip func(string) bool) (source, error) {
@@ -97,6 +109,7 @@ func newSource(recursive bool, skip func(string) bool) (source, error) {
 		done:      make(chan struct{}),
 		wds:       map[int32][]wdInfo{},
 		dirs:      map[string]int32{},
+		dirSeq:    map[string]uint64{},
 		asked:     map[string]bool{},
 		parents:   map[string]bool{},
 	}
@@ -142,6 +155,36 @@ func (s *inotify) rmWatch(wd int32) {
 	_ = raw.Control(func(fd uintptr) {
 		syscall.InotifyRmWatch(int(fd), uint32(wd))
 	})
+}
+
+func (s *inotify) setSkipBatch(fn func(paths []string) []bool) {
+	s.skipBatch = fn
+}
+
+func (s *inotify) filterSkippedDirs(candidates []string) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if s.skipBatch != nil && len(candidates) > 1 {
+		ignored := s.skipBatch(candidates)
+		kept := candidates[:0]
+		for i, c := range candidates {
+			if !ignored[i] {
+				kept = append(kept, c)
+			}
+		}
+		return kept
+	}
+	if s.skip == nil {
+		return candidates
+	}
+	kept := candidates[:0]
+	for _, c := range candidates {
+		if !s.skip(c) {
+			kept = append(kept, c)
+		}
+	}
+	return kept
 }
 
 func (s *inotify) watch(dirs []string) error {
@@ -236,15 +279,22 @@ func (s *inotify) watchTrees(roots []string, maxDirs int) error {
 	}
 
 	s.mu.Lock()
+	s.isTree = true
 	prevAsked := s.asked
 	prevParents := s.parents
 	prevMaxDirs := s.maxDirs
-	prevDirs := make(map[string]bool, len(s.dirs))
+	prevDirs := make(map[string]uint64, len(s.dirs))
 	for d := range s.dirs {
-		prevDirs[d] = true
+		if s.dirSeq != nil {
+			prevDirs[d] = s.dirSeq[d]
+		} else {
+			prevDirs[d] = 0
+		}
 	}
 	// Expose new roots in s.asked during the walk so concurrent
 	// dirAppeared events below them install watches immediately.
+	// Keep a bounded maxDirs during overlap replacement so concurrent
+	// dirAppeared cannot grow watches without limit.
 	mergedAsked := maps.Clone(prevAsked)
 	if mergedAsked == nil {
 		mergedAsked = make(map[string]bool, len(cleanRoots))
@@ -253,7 +303,9 @@ func (s *inotify) watchTrees(roots []string, maxDirs int) error {
 		mergedAsked[r] = true
 	}
 	s.asked = mergedAsked
-	s.maxDirs = 0
+	if maxDirs > 0 {
+		s.maxDirs = maxDirs + len(prevDirs)
+	}
 	s.mu.Unlock()
 
 	wanted := make(map[string]bool)
@@ -266,7 +318,7 @@ func (s *inotify) watchTrees(roots []string, maxDirs int) error {
 		// Drop any watches dynamically added during this failed walk.
 		var extra []string
 		for d := range s.dirs {
-			if !prevDirs[d] && !prevAsked[d] && !prevParents[d] && !s.below(prevAsked, d) {
+			if _, wasPrev := prevDirs[d]; !wasPrev && !prevAsked[d] && !prevParents[d] && !s.below(prevAsked, d) {
 				extra = append(extra, d)
 			}
 		}
@@ -280,51 +332,49 @@ func (s *inotify) watchTrees(roots []string, maxDirs int) error {
 	}
 
 	for _, root := range cleanRoots {
-		stack := []string{root}
-		for len(stack) > 0 {
-			p := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if wanted[p] {
-				continue
-			}
-			if maxDirs > 0 && len(wanted) >= maxDirs {
-				rollback()
-				return fmt.Errorf("%s: %w (%d)", root, errTooManyDirs, maxDirs)
-			}
-			strict := p == root
-			s.mu.Lock()
-			_, existed := s.dirs[p]
-			err := s.addLocked(p, strict)
-			if err == nil && !existed {
-				if _, now := s.dirs[p]; now {
-					added[p] = true
+		level := []string{root}
+		for len(level) > 0 {
+			var nextCandidates []string
+			for _, p := range level {
+				if wanted[p] {
+					continue
 				}
-			}
-			s.mu.Unlock()
-			if err != nil {
-				rollback()
-				return fmt.Errorf("%s: %w", root, err)
-			}
-			wanted[p] = true
-
-			entries, err := os.ReadDir(p)
-			if err != nil {
-				if strict {
+				if maxDirs > 0 && len(wanted) >= maxDirs {
+					rollback()
+					return fmt.Errorf("%s: %w (%d)", root, errTooManyDirs, maxDirs)
+				}
+				strict := p == root
+				s.mu.Lock()
+				_, existed := s.dirs[p]
+				err := s.addLocked(p, strict)
+				if err == nil && !existed {
+					if _, now := s.dirs[p]; now {
+						added[p] = true
+					}
+				}
+				s.mu.Unlock()
+				if err != nil {
 					rollback()
 					return fmt.Errorf("%s: %w", root, err)
 				}
-				continue
-			}
-			for _, de := range entries {
-				if !de.IsDir() {
+				wanted[p] = true
+
+				entries, err := os.ReadDir(p)
+				if err != nil {
+					if strict {
+						rollback()
+						return fmt.Errorf("%s: %w", root, err)
+					}
 					continue
 				}
-				child := filepath.Join(p, de.Name())
-				if s.skip != nil && s.skip(child) {
-					continue
+				for _, de := range entries {
+					if !de.IsDir() {
+						continue
+					}
+					nextCandidates = append(nextCandidates, filepath.Join(p, de.Name()))
 				}
-				stack = append(stack, child)
 			}
+			level = s.filterSkippedDirs(nextCandidates)
 		}
 	}
 
@@ -337,7 +387,13 @@ func (s *inotify) watchTrees(roots []string, maxDirs int) error {
 	var drop []string
 	kept := 0
 	for d := range s.dirs {
-		if wanted[d] || (!prevDirs[d] && s.below(newAsked, d)) {
+		prevSeq, wasPrev := prevDirs[d]
+		curSeq := uint64(0)
+		if s.dirSeq != nil {
+			curSeq = s.dirSeq[d]
+		}
+		recreated := wasPrev && curSeq != prevSeq
+		if wanted[d] || ((!wasPrev || recreated) && s.below(newAsked, d)) {
 			kept++
 			continue
 		}
@@ -363,12 +419,20 @@ func (s *inotify) below(dirs map[string]bool, dir string) bool {
 	if len(dirs) == 0 {
 		return false
 	}
-	for d := filepath.Dir(dir); d != dir; dir, d = d, filepath.Dir(d) {
+	for {
+		// Stop before filepath.Dir("..") wraps inward to ".".
+		if dir == ".." {
+			return false
+		}
+		d := filepath.Dir(dir)
+		if d == dir {
+			return false
+		}
 		if dirs[d] {
 			return true
 		}
+		dir = d
 	}
-	return false
 }
 
 // add watches dir; a directory that does not exist is not an error.
@@ -402,7 +466,8 @@ func (s *inotify) addLocked(dir string, strict bool) error {
 	}
 	id, hasID := statDirID(dir)
 	wd32 := int32(wd)
-	info := wdInfo{dir: dir, id: id, hasID: hasID}
+	s.nextSeq++
+	info := wdInfo{dir: dir, id: id, hasID: hasID, seq: s.nextSeq}
 	list := s.wds[wd32]
 	replaced := false
 	for i := range list {
@@ -416,6 +481,10 @@ func (s *inotify) addLocked(dir string, strict bool) error {
 		s.wds[wd32] = append(list, info)
 	}
 	s.dirs[dir] = wd32
+	if s.dirSeq == nil {
+		s.dirSeq = map[string]uint64{}
+	}
+	s.dirSeq[dir] = s.nextSeq
 	return nil
 }
 
@@ -427,6 +496,7 @@ func (s *inotify) removeAlias(dir string) {
 		return
 	}
 	delete(s.dirs, dir)
+	delete(s.dirSeq, dir)
 	list := slices.DeleteFunc(s.wds[wd], func(info wdInfo) bool {
 		return info.dir == dir
 	})
@@ -444,6 +514,7 @@ func (s *inotify) forgetWD(wd int32) {
 	for _, info := range s.wds[wd] {
 		if s.dirs[info.dir] == wd {
 			delete(s.dirs, info.dir)
+			delete(s.dirSeq, info.dir)
 		}
 	}
 	delete(s.wds, wd)
@@ -456,6 +527,13 @@ func (s *inotify) addTree(dir string) {
 	if s.closing.Load() {
 		return
 	}
+	var batch []string
+	flush := func() {
+		if len(batch) > 0 {
+			s.pushBatch(batch)
+			batch = batch[:0]
+		}
+	}
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if s.closing.Load() {
 			return filepath.SkipAll
@@ -463,8 +541,11 @@ func (s *inotify) addTree(dir string) {
 		if err != nil {
 			return nil //nolint:nilerr // an unreadable entry is skipped; the walk goes on
 		}
-		if p != dir {
-			s.push(p)
+		if p != dir && !s.isAll() {
+			batch = append(batch, p)
+			if len(batch) >= 256 {
+				flush()
+			}
 		}
 		if !d.IsDir() {
 			return nil
@@ -473,8 +554,14 @@ func (s *inotify) addTree(dir string) {
 			return filepath.SkipDir
 		}
 		s.mu.Lock()
-		err = s.add(p)
+		stillWanted := s.asked[p] || s.below(s.asked, p)
+		if stillWanted {
+			err = s.add(p)
+		}
 		s.mu.Unlock()
+		if !stillWanted {
+			return filepath.SkipDir
+		}
 		if errors.Is(err, errWatchLimit) || errors.Is(err, errTooManyDirs) {
 			s.fail(err)
 			return filepath.SkipAll
@@ -488,6 +575,7 @@ func (s *inotify) addTree(dir string) {
 		}
 		return nil
 	})
+	flush()
 }
 
 func (s *inotify) read() {
@@ -506,21 +594,31 @@ func (s *inotify) read() {
 }
 
 func (s *inotify) parseEvents(buf []byte) {
+	var batch []string
 	off := 0
 	for off+syscall.SizeofInotifyEvent <= len(buf) {
-		ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[off]))
+		wd := int32(binary.NativeEndian.Uint32(buf[off:]))
+		mask := binary.NativeEndian.Uint32(buf[off+4:])
+		nameLen := binary.NativeEndian.Uint32(buf[off+12:])
 		avail := len(buf) - (off + syscall.SizeofInotifyEvent)
-		if uint64(ev.Len) > uint64(avail) {
+		if uint64(nameLen) > uint64(avail) {
+			if len(batch) > 0 {
+				s.pushBatch(batch)
+				batch = batch[:0]
+			}
 			s.lost()
 			return
 		}
-		nameEnd := off + syscall.SizeofInotifyEvent + int(ev.Len)
+		nameEnd := off + syscall.SizeofInotifyEvent + int(nameLen)
 		name := buf[off+syscall.SizeofInotifyEvent : nameEnd]
 		off = nameEnd
 		if i := bytes.IndexByte(name, 0); i >= 0 {
 			name = name[:i]
 		}
-		s.event(ev.Wd, ev.Mask, string(name))
+		batch = s.eventInto(wd, mask, string(name), batch)
+	}
+	if len(batch) > 0 {
+		s.pushBatch(batch)
 	}
 	if off < len(buf) {
 		s.lost()
@@ -528,13 +626,57 @@ func (s *inotify) parseEvents(buf []byte) {
 }
 
 func (s *inotify) event(wd int32, mask uint32, name string) {
-	if mask&syscall.IN_Q_OVERFLOW != 0 {
-		s.lost()
+	if batch := s.eventInto(wd, mask, name, nil); len(batch) > 0 {
+		s.pushBatch(batch)
+	}
+}
+
+func (s *inotify) triggerRebuild() {
+	// Unit tests with a mock inotify (s.f == nil) expect synchronous rebuild.
+	if s.f == nil {
 		s.rebuild()
 		return
 	}
+	s.rebuildMu.Lock()
+	if s.closing.Load() {
+		s.rebuildMu.Unlock()
+		return
+	}
+	if s.rebuildCh == nil {
+		s.rebuildCh = make(chan struct{}, 1)
+		s.rebuildStop = make(chan struct{})
+		s.rebuildWG.Add(1)
+		go func() {
+			defer s.rebuildWG.Done()
+			for {
+				select {
+				case <-s.rebuildStop:
+					return
+				case <-s.rebuildCh:
+					if s.closing.Load() {
+						return
+					}
+					s.rebuild()
+				}
+			}
+		}()
+	}
+	select {
+	case s.rebuildCh <- struct{}{}:
+	default:
+	}
+	s.rebuildMu.Unlock()
+}
+
+func (s *inotify) eventInto(wd int32, mask uint32, name string, batch []string) []string {
+	if mask&syscall.IN_Q_OVERFLOW != 0 {
+		s.lost()
+		s.triggerRebuild()
+		return batch
+	}
 	var single [1]wdInfo
 	var infos []wdInfo
+	var lostRoot string
 	s.mu.Lock()
 	if list := s.wds[wd]; len(list) == 1 {
 		single[0] = list[0]
@@ -544,28 +686,43 @@ func (s *inotify) event(wd int32, mask uint32, name string) {
 	}
 	if len(infos) > 0 && mask&(syscall.IN_IGNORED|syscall.IN_DELETE_SELF) != 0 {
 		// Gone, and its watch with it.
+		if s.isTree {
+			for _, info := range infos {
+				if s.asked[info.dir] {
+					lostRoot = info.dir
+					break
+				}
+			}
+		}
 		s.forgetWD(wd)
 	}
 	var readd []string
 	if len(infos) > 0 && mask&syscall.IN_MOVE_SELF != 0 {
-		readd = s.movedSelf(wd, infos)
+		var movedRoot string
+		readd, movedRoot = s.movedSelf(wd, infos)
+		if lostRoot == "" && movedRoot != "" {
+			lostRoot = movedRoot
+		}
 	}
 	s.mu.Unlock()
 	if len(infos) == 0 {
-		return
+		return batch
 	}
-	checkDirAppeared := s.recursive && mask&syscall.IN_ISDIR != 0 && mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0 && name != ""
+	checkDirAppeared := mask&syscall.IN_ISDIR != 0 && mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0 && name != ""
 	var appeared []string
 	if checkDirAppeared && len(infos) > 1 {
 		appeared = make([]string, 0, len(infos))
 	}
 	var singleAppeared string
+	skipPush := s.isAll()
 	for _, info := range infos {
 		path := info.dir
 		if name != "" {
 			path = filepath.Join(info.dir, name)
 		}
-		s.push(path)
+		if !skipPush {
+			batch = append(batch, path)
+		}
 		if checkDirAppeared {
 			if len(infos) == 1 {
 				singleAppeared = path
@@ -573,6 +730,9 @@ func (s *inotify) event(wd int32, mask uint32, name string) {
 				appeared = append(appeared, path)
 			}
 		}
+	}
+	if lostRoot != "" {
+		s.fail(fmt.Errorf("inotify: %s is no longer watched", lostRoot))
 	}
 	if !s.closing.Load() {
 		for _, dir := range readd {
@@ -588,6 +748,7 @@ func (s *inotify) event(wd int32, mask uint32, name string) {
 			}
 		}
 	}
+	return batch
 }
 
 // rebuild refreshes watches and directory/WD mappings after IN_Q_OVERFLOW
@@ -677,50 +838,56 @@ func (s *inotify) rebuild() {
 
 	visited := make(map[string]bool)
 	for root := range asked {
-		stack := []string{root}
-		for len(stack) > 0 {
+		level := []string{root}
+		for len(level) > 0 {
 			if s.closing.Load() {
 				return
 			}
-			p := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if visited[p] {
-				continue
-			}
-			visited[p] = true
-
-			s.mu.Lock()
-			stillAsked := s.asked[root]
-			var err error
-			if stillAsked {
-				err = s.add(p)
-			}
-			s.mu.Unlock()
-			if !stillAsked {
-				break
-			}
-			if err != nil {
-				if s.closing.Load() || errors.Is(err, os.ErrClosed) {
+			var nextCandidates []string
+			rootDropped := false
+			for _, p := range level {
+				if s.closing.Load() {
 					return
 				}
-				s.fail(err)
-				return
-			}
+				if visited[p] {
+					continue
+				}
+				visited[p] = true
 
-			entries, err := os.ReadDir(p)
-			if err != nil {
-				continue
-			}
-			for _, de := range entries {
-				if !de.IsDir() {
+				s.mu.Lock()
+				stillAsked := s.asked[root]
+				var err error
+				if stillAsked {
+					err = s.add(p)
+				}
+				s.mu.Unlock()
+				if !stillAsked {
+					rootDropped = true
+					break
+				}
+				if err != nil {
+					if s.closing.Load() || errors.Is(err, os.ErrClosed) {
+						return
+					}
+					s.fail(err)
+					return
+				}
+
+				entries, err := os.ReadDir(p)
+				if err != nil {
 					continue
 				}
-				child := filepath.Join(p, de.Name())
-				if s.skip != nil && s.skip(child) {
-					continue
+				for _, de := range entries {
+					if !de.IsDir() {
+						continue
+					}
+					nextCandidates = append(nextCandidates, filepath.Join(p, de.Name()))
 				}
-				stack = append(stack, child)
 			}
+			if rootDropped {
+				break
+			}
+			level = s.filterSkippedDirs(nextCandidates)
 		}
 	}
 }
@@ -736,7 +903,7 @@ func (s *inotify) rebuild() {
 //
 // Any stale alias where a replacement directory now exists is returned
 // so the caller can watch it afresh. s.mu is held.
-func (s *inotify) movedSelf(wd int32, infos []wdInfo) (readd []string) {
+func (s *inotify) movedSelf(wd int32, infos []wdInfo) (readd []string, lostRoot string) {
 	var kept, stale []wdInfo
 	for _, info := range infos {
 		cur, curOK := statDirID(info.dir)
@@ -747,10 +914,12 @@ func (s *inotify) movedSelf(wd int32, infos []wdInfo) (readd []string) {
 		stale = append(stale, info)
 		if curOK {
 			readd = append(readd, info.dir)
+		} else if s.isTree && s.asked[info.dir] && lostRoot == "" {
+			lostRoot = info.dir
 		}
 	}
 	if len(stale) == 0 {
-		return nil
+		return nil, ""
 	}
 	newDir := ""
 	if len(kept) > 0 {
@@ -764,7 +933,7 @@ func (s *inotify) movedSelf(wd int32, infos []wdInfo) (readd []string) {
 			s.removeDescendants(info.dir)
 		}
 	}
-	return readd
+	return readd, lostRoot
 }
 
 // removeDescendants drops watches and mappings for every watched path
@@ -816,6 +985,7 @@ func (s *inotify) moveDescendants(oldDir, newDir string) {
 			}
 		}
 		delete(s.dirs, d)
+		delete(s.dirSeq, d)
 		list := slices.DeleteFunc(s.wds[wd], func(item wdInfo) bool {
 			return item.dir == d
 		})
@@ -826,6 +996,10 @@ func (s *inotify) moveDescendants(oldDir, newDir string) {
 			}
 			s.wds[wd] = list
 			s.dirs[dst] = wd
+			if s.dirSeq == nil {
+				s.dirSeq = map[string]uint64{}
+			}
+			s.dirSeq[dst] = info.seq
 		} else if existingWD == wd {
 			s.wds[wd] = list
 		} else {
@@ -859,17 +1033,27 @@ func (s *inotify) watchAgain(dir string) {
 	}
 }
 
-// dirAppeared watches a directory made or moved into a recursively
-// watched directory, ignoring directories appearing in non-recursive
-// parent watches.
+// dirAppeared watches a directory made or moved into a watched directory.
+// In recursive mode it installs subtree watches under asked roots; in both
+// recursive and non-recursive modes it re-attaches watches when an explicit
+// root or parent directory is replaced/recreated in place.
 func (s *inotify) dirAppeared(path string, mask uint32, name string) {
-	if !s.recursive || mask&syscall.IN_ISDIR == 0 || mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) == 0 || name == "" {
+	if mask&syscall.IN_ISDIR == 0 || mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) == 0 || name == "" {
 		return
 	}
 	s.mu.Lock()
-	want := s.asked[path] || s.below(s.asked, path)
+	wantRec := s.recursive && (s.asked[path] || s.below(s.asked, path))
+	wantExact := !wantRec && (s.asked[path] || s.parents[path])
+	if wantExact {
+		err := s.add(path)
+		s.mu.Unlock()
+		if errors.Is(err, errWatchLimit) || errors.Is(err, errTooManyDirs) {
+			s.fail(err)
+		}
+		return
+	}
 	s.mu.Unlock()
-	if !want {
+	if !wantRec {
 		return
 	}
 	if s.skip == nil || !s.skip(path) {
@@ -879,6 +1063,15 @@ func (s *inotify) dirAppeared(path string, mask uint32, name string) {
 
 func (s *inotify) close() {
 	s.closing.Store(true)
-	s.f.Close()
-	<-s.done
+	if s.f != nil {
+		s.f.Close()
+		<-s.done
+	}
+	s.rebuildMu.Lock()
+	stop := s.rebuildStop
+	s.rebuildMu.Unlock()
+	if stop != nil {
+		close(stop)
+		s.rebuildWG.Wait()
+	}
 }
