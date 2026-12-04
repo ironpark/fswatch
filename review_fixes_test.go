@@ -19,6 +19,12 @@ func TestReconcileStatBeforeReadDir(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "sub")
 	mkfiles(t, dir, map[string]string{"sub/a.txt": "a"})
+	// Backdate sub so creating late.txt strictly advances sub's mtime even on
+	// Windows' ~15.6ms coarse filesystem clock.
+	past := time.Now().Add(-2 * time.Second)
+	if err := os.Chtimes(sub, past, past); err != nil {
+		t.Fatal(err)
+	}
 
 	late := filepath.Join(sub, "late.txt")
 	var injected atomic.Bool
@@ -427,6 +433,18 @@ func TestTreeSymlinkIntermediatePassesIsDirFalse(t *testing.T) {
 	}
 }
 
+func bumpDirMtime(t *testing.T, dir string) {
+	t.Helper()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := fi.ModTime().Add(time.Second)
+	if err := os.Chtimes(dir, next, next); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRelistDirsIncrementalRegularFiles(t *testing.T) {
 	dir := t.TempDir()
 	mkfiles(t, dir, map[string]string{"a.txt": "a", "b.txt": "b"})
@@ -436,6 +454,7 @@ func TestRelistDirsIncrementalRegularFiles(t *testing.T) {
 	c := filepath.Join(dir, "c.txt")
 	touch(t, c, "c")
 	remove(t, filepath.Join(dir, "a.txt"))
+	bumpDirMtime(t, dir)
 	got := mustSync(t, w).Changes
 	want := []Event{ev(Remove, filepath.Join(dir, "a.txt")), ev(Create, c)}
 	sortEvents(want)
@@ -445,6 +464,7 @@ func TestRelistDirsIncrementalRegularFiles(t *testing.T) {
 
 	// Adding a subdirectory must still fall back to full reconcile and discover children.
 	mkfiles(t, dir, map[string]string{"sub/d.txt": "d"})
+	bumpDirMtime(t, dir)
 	got2 := mustSync(t, w).Changes
 	if !slices.Contains(got2, Event{Path: filepath.Join(dir, "sub"), Op: Create, Dir: true}) ||
 		!slices.Contains(got2, ev(Create, filepath.Join(dir, "sub", "d.txt"))) {
