@@ -43,6 +43,8 @@ func stat(path string) stamp {
 	return st
 }
 
+// statResult leaves stamp.ino 0: Windows file IDs need an open handle,
+// which a scan of every path cannot afford.
 func statResult(path string) (stamp, bool) {
 	var buf [260]uint16
 	if len(path) < 248 {

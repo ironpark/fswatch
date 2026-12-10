@@ -326,17 +326,24 @@ type Options struct {
 	// once.
 	Steady time.Duration
 	// Poll is the time between scans when there are no notifications.
-	// Zero or negative is [DefaultPoll].
+	// Zero or negative is [DefaultPoll], which the watcher stretches, up
+	// to [MaxAdaptiveInterval], while a scan takes more than a quarter of
+	// it, so that polling a large tree does not keep a CPU busy; a Poll
+	// given is kept as it is.
 	Poll time.Duration
 	// Sweep is the time between periodic safety scans while notifications
 	// are active, catching notifications the OS never delivered (such as
 	// on network mounts, replaced roots, or case-mismatched paths). Zero
-	// is [DefaultSweep]; [Disabled] (or any negative duration) disables
-	// periodic safety scans and removes that safety net.
+	// is [DefaultSweep], stretched as the default Poll is; [Disabled] (or
+	// any negative duration) disables periodic safety scans and removes
+	// that safety net.
 	Sweep time.Duration
 	// NoNotify polls instead of asking the operating system, for a file
 	// system whose notifications cannot be trusted, such as a network
-	// mount, and for tests.
+	// mount, and for tests. Without it, a watcher that could not open the
+	// system's notifications, or lost them, polls while it tries them
+	// again, after 5s, 10s, 30s and then every minute, and goes back to
+	// them once they work.
 	NoNotify bool
 	// Logf, when set, is told what a person should know, such as the
 	// watcher falling back to polling and why. It may be called from
@@ -349,6 +356,12 @@ type Options struct {
 	// ready to report changes. It is not called if Run exits before becoming
 	// ready (for example, when ctx is already canceled).
 	OnReady func()
+
+	// explicitPoll and explicitSweep record that the caller gave Poll or
+	// Sweep, which are then kept as given rather than adapted to how long
+	// scans take. defaults sets them.
+	explicitPoll  bool
+	explicitSweep bool
 }
 
 func (o *Options) defaults() {
@@ -358,13 +371,39 @@ func (o *Options) defaults() {
 	if o.Steady == 0 {
 		o.Steady = DefaultSteady
 	}
+	o.explicitPoll = o.Poll > 0
 	if o.Poll <= 0 {
 		o.Poll = DefaultPoll
 	}
+	o.explicitSweep = o.Sweep != 0
 	if o.Sweep == 0 {
 		o.Sweep = DefaultSweep
 	}
 }
+
+// MaxAdaptiveInterval bounds how far the watcher stretches the default
+// [Options.Poll] or [Options.Sweep] when scans are slow.
+const MaxAdaptiveInterval = 30 * time.Second
+
+// adaptiveInterval is the time until the next periodic scan when the
+// default interval base is in use and the last scan took last: base while
+// scans take at most a quarter of it, else four times the scan, so that
+// scanning takes no more than a fifth of the time, but never past
+// MaxAdaptiveInterval.
+func adaptiveInterval(base, last time.Duration) time.Duration {
+	if last <= base/4 {
+		return base
+	}
+	return min(max(base, 4*last), max(base, MaxAdaptiveInterval))
+}
+
+// recoverSteps are the multiples of the recovery base delay between tries
+// to reopen the system's notifications after falling back to polling:
+// with the default base, 5s, 10s, 30s, then every minute.
+var recoverSteps = [...]time.Duration{1, 2, 6, 12}
+
+// defaultRecoverBase is the first delay before reopening notifications.
+const defaultRecoverBase = 5 * time.Second
 
 type syncReq struct {
 	ctx   context.Context
@@ -424,6 +463,8 @@ type Watcher struct {
 	fallbackErr error         // reason Run fell back to polling, if any
 	// hintScanThreshold overrides defaultHintScanThreshold in tests when > 0.
 	hintScanThreshold int
+	// recoverBase overrides defaultRecoverBase in tests when > 0.
+	recoverBase time.Duration
 	// onFull, when set, is called as a full rescan starts; for tests.
 	onFull func()
 }
@@ -1199,6 +1240,7 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 	l.rewatch()
 	if w.Len() > 0 {
 		l.check(false, nil)
+		l.adaptTick()
 	} else {
 		l.scanShape = l.watchShape
 	}
@@ -1223,6 +1265,9 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 			l.onSettle()
 		case <-l.tickC():
 			_ = l.check(false, w.takeDueDirs())
+			l.adaptTick()
+		case <-l.recoverC:
+			l.tryRecover()
 		case <-l.retryC:
 			l.retryC = nil
 			if due := w.takeDueDirs(); len(due) > 0 {
@@ -1254,13 +1299,26 @@ type runLoop struct {
 	timer      *time.Timer
 	retryC     <-chan time.Time
 	retryTimer *time.Timer
+	// tickEvery is the period tick runs at now: Poll or Sweep, or longer
+	// while scans are slow and the default is in use.
+	tickEvery time.Duration
+	// recoverC fires when it is time to try the system's notifications
+	// again after falling back to polling; recoverTries counts the tries
+	// since the last success, for the backoff.
+	recoverC     <-chan time.Time
+	recoverTimer *time.Timer
+	recoverTries int
+	recovering   bool // a fallback while trying again is traced, not logged
+	// filterRoots is the roots as the source's path filter reads them,
+	// without a lock, from the system's callback thread.
+	filterRoots rootSnapshot
 }
 
 // startRun assembles a run loop: the system source, if there is one, and
 // a ticker for polling or periodic rescans.
 func (w *Watcher) startRun(ctx context.Context, out chan<- Batch) *runLoop {
 	l := &runLoop{w: w, ctx: ctx, out: out, watchShape: -1, scanShape: -1}
-	l.src = w.openSource()
+	l.src = w.openSource(&l.filterRoots)
 	w.mu.Lock()
 	if l.src == nil {
 		w.mode = "poll"
@@ -1270,11 +1328,114 @@ func (w *Watcher) startRun(ctx context.Context, out chan<- Batch) *runLoop {
 	}
 	w.mu.Unlock()
 	if l.src == nil {
-		l.tick = time.NewTicker(w.o.Poll)
+		l.setTick(w.o.Poll)
+		l.armRecover()
 	} else if w.o.Sweep > 0 {
-		l.tick = time.NewTicker(w.o.Sweep)
+		l.setTick(w.o.Sweep)
 	}
 	return l
+}
+
+// setTick has the periodic scan run every d, making the ticker if there
+// is none.
+func (l *runLoop) setTick(d time.Duration) {
+	l.tickEvery = d
+	if l.tick == nil {
+		l.tick = time.NewTicker(d)
+	} else {
+		l.tick.Reset(d)
+	}
+}
+
+// adaptTick stretches or restores the period of the periodic scan after a
+// scan took l.w.lastScan, when the period is the default Poll or Sweep;
+// one the caller gave is kept.
+func (l *runLoop) adaptTick() {
+	if l.tick == nil {
+		return
+	}
+	w := l.w
+	base, explicit := w.o.Poll, w.o.explicitPoll
+	if l.src != nil {
+		base, explicit = w.o.Sweep, w.o.explicitSweep
+	}
+	if explicit || base <= 0 {
+		return
+	}
+	w.mu.Lock()
+	last := w.lastScan
+	w.mu.Unlock()
+	next := adaptiveInterval(base, last)
+	if next == l.tickEvery {
+		return
+	}
+	if next != base {
+		w.tracef("a scan took %s: scanning every %s instead of %s", last, next, base)
+	}
+	l.setTick(next)
+}
+
+// armRecover schedules the next try to reopen the system's notifications
+// while polling for want of them. NoNotify polls by choice and never
+// tries.
+func (l *runLoop) armRecover() {
+	w := l.w
+	if w.o.NoNotify || l.src != nil || l.recoverC != nil {
+		return
+	}
+	base := w.recoverBase
+	if base <= 0 {
+		base = defaultRecoverBase
+	}
+	d := base * recoverSteps[min(l.recoverTries, len(recoverSteps)-1)]
+	l.recoverTries++
+	if l.recoverTimer == nil {
+		l.recoverTimer = time.NewTimer(d)
+	} else {
+		l.recoverTimer.Reset(d)
+	}
+	l.recoverC = l.recoverTimer.C
+	w.tracef("trying the system's notifications again in %s", d)
+}
+
+// tryRecover tries the system's notifications again. Once they open and
+// watch the set, the watcher leaves polling for them, restores the safety
+// sweep, and scans everything, for what changed while it switched;
+// otherwise it polls on and tries again later.
+func (l *runLoop) tryRecover() {
+	l.recoverC = nil
+	w := l.w
+	if w.o.NoNotify || l.src != nil {
+		return
+	}
+	src, err := w.dialSource(&l.filterRoots)
+	if err != nil {
+		w.tracef("the system's notifications are still unavailable: %v", err)
+		l.armRecover()
+		return
+	}
+	l.src = src
+	w.mu.Lock()
+	w.mode = "notify"
+	w.fallbackErr = nil
+	w.mu.Unlock()
+	if w.o.Sweep > 0 {
+		l.setTick(w.o.Sweep)
+	} else if l.tick != nil {
+		l.tick.Stop()
+		l.tick = nil
+		l.tickEvery = 0
+	}
+	l.watchShape = -1 // watch the whole set on the new source
+	l.recovering = true
+	l.rewatch()
+	l.recovering = false
+	if l.src == nil {
+		return // rewatch fell back again, and armed the next try
+	}
+	l.recoverTries = 0
+	w.logf("the system's notifications work again; no longer polling")
+	_ = l.check(true, nil)
 }
 
 // claimRun waits for any other Run to end and marks the watcher busy.
@@ -1308,6 +1469,9 @@ func (l *runLoop) stop() {
 	}
 	if l.tick != nil {
 		l.tick.Stop()
+	}
+	if l.recoverTimer != nil {
+		l.recoverTimer.Stop()
 	}
 }
 
@@ -1353,15 +1517,24 @@ func (l *runLoop) rewatch() bool {
 
 	w.mu.Lock()
 	s := w.shape
-	var entryDirs, parentDirs []string
+	var entryDirs, parentDirs, rootList []string
 	if s != l.watchShape && l.src != nil {
 		if useTreeRoots {
 			entryDirs, parentDirs = w.rootDirs(skipExistingParents)
 		} else {
 			entryDirs, parentDirs = w.dirs()
 		}
+		rootList = make([]string, 0, len(w.roots))
+		for r := range w.roots {
+			rootList = append(rootList, r)
+		}
 	}
 	w.mu.Unlock()
+	if rootList != nil {
+		// Before the new watches, so their first events are judged against
+		// the roots they were made for.
+		l.filterRoots.store(rootList)
+	}
 	if s == l.watchShape {
 		return false
 	}
@@ -1622,15 +1795,14 @@ func (l *runLoop) serve(runCtx context.Context, req syncReq) {
 }
 
 // openSource returns the system's source watching the set's directories,
-// or nil to poll, saying why when it matters.
-func (w *Watcher) openSource() source {
+// or nil to poll, saying why when it matters. roots is what the source's
+// path filter, if it takes one, reads the watched roots from.
+func (w *Watcher) openSource(roots *rootSnapshot) source {
 	if w.o.NoNotify {
 		w.tracef("polling every %s, as asked", w.o.Poll)
 		return nil
 	}
-	src, err := w.newSource(w.o.Recursive, func(dir string) bool {
-		return w.ignoredBelow(w.rootFor(dir), dir, true)
-	})
+	src, err := w.dialSource(roots)
 	if err != nil {
 		w.mu.Lock()
 		w.fallbackErr = err
@@ -1641,20 +1813,40 @@ func (w *Watcher) openSource() source {
 	return src
 }
 
-// fallBack gives up on src after err, for polling.
+// dialSource opens the system's source and, when it follows whole trees,
+// has it drop on its own thread the paths the fixed patterns of an
+// [*Ignore] leave out.
+func (w *Watcher) dialSource(roots *rootSnapshot) (source, error) {
+	src, err := w.newSource(w.o.Recursive, func(dir string) bool {
+		return w.ignoredBelow(w.rootFor(dir), dir, true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if pf, ok := src.(pathFilterSetter); ok {
+		if fn := fixedPatternFilter(w.ignoreRules(), roots); fn != nil {
+			pf.setPathFilter(fn)
+		}
+	}
+	return src, nil
+}
+
+// fallBack gives up on src after err, for polling, and schedules a try
+// to have the system's notifications back.
 func (l *runLoop) fallBack(err error) {
 	l.w.mu.Lock()
 	l.w.mode = "poll"
 	l.w.fallbackErr = err
 	l.w.mu.Unlock()
-	l.w.logf("%v; looking for changes every %s instead", err, l.w.o.Poll)
+	if l.recovering {
+		l.w.tracef("%v; looking for changes every %s instead", err, l.w.o.Poll)
+	} else {
+		l.w.logf("%v; looking for changes every %s instead", err, l.w.o.Poll)
+	}
 	l.src.close()
 	l.src = nil
-	if l.tick == nil {
-		l.tick = time.NewTicker(l.w.o.Poll)
-	} else {
-		l.tick.Reset(l.w.o.Poll)
-	}
+	l.setTick(l.w.o.Poll)
+	l.armRecover()
 }
 
 // parentOf returns the parent directory of cleaned path r, avoiding

@@ -12,6 +12,7 @@ func stat(path string) stamp {
 	return st
 }
 
+// statResult leaves stamp.ino 0: there is no portable inode number here.
 func statResult(path string) (stamp, bool) {
 	fi, err := os.Stat(path)
 	if err != nil {

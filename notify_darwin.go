@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	_ source         = (*fsevents)(nil)
-	_ parentWatcher  = (*fsevents)(nil)
-	_ treeRootSource = (*fsevents)(nil)
+	_ source           = (*fsevents)(nil)
+	_ parentWatcher    = (*fsevents)(nil)
+	_ treeRootSource   = (*fsevents)(nil)
+	_ pathFilterSetter = (*fsevents)(nil)
 )
 
 // On macOS the source is FSEvents, called through purego so that a
@@ -161,6 +162,10 @@ func fsCallback(_ uintptr, info uintptr, n uintptr, paths, flags, _ unsafe.Point
 	real := s.real
 	directOnly := s.directOnly
 	s.rmu.Unlock()
+	var filter func(string) bool
+	if fp := s.filter.Load(); fp != nil {
+		filter = *fp
+	}
 
 	var matched []string
 	signaled := false
@@ -181,9 +186,10 @@ func fsCallback(_ uintptr, info uintptr, n uintptr, paths, flags, _ unsafe.Point
 		path := cString(p)
 		matched = appendGivenFiltered(matched[:0], real, directOnly, path)
 		for _, g := range matched {
+			if filter != nil && filter(g) {
+				continue
+			}
 			s.queue.pushLocked(g)
-		}
-		if len(matched) > 0 {
 			signaled = true
 		}
 	}
@@ -212,6 +218,9 @@ type fsevents struct {
 	key          uintptr
 	recursive    bool
 	needRecreate atomic.Bool
+	// filter, when set, drops paths in the callback before they are
+	// queued; see pathFilterSetter.
+	filter atomic.Pointer[func(string) bool]
 
 	mu          sync.Mutex // held while the stream is replaced
 	stream      uintptr
@@ -242,6 +251,14 @@ func newSource(recursive bool, _ func(string) bool) (source, error) {
 	fse.streams[s.key] = s
 	fse.mu.Unlock()
 	return s, nil
+}
+
+func (s *fsevents) setPathFilter(fn func(string) bool) {
+	if fn == nil {
+		s.filter.Store(nil)
+		return
+	}
+	s.filter.Store(&fn)
 }
 
 func (s *fsevents) watchesSubtrees() bool             { return s.recursive }
