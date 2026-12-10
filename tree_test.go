@@ -78,7 +78,7 @@ func treeQuiet(t *testing.T, out <-chan TreeBatch) {
 func requireNativeTreeNotify(t *testing.T) {
 	t.Helper()
 	switch runtime.GOOS {
-	case "darwin", "linux", "windows":
+	case "darwin", "linux", "windows", "freebsd", "openbsd", "netbsd", "dragonfly":
 	default:
 		t.Skipf("native tree notifications are not supported on %s (ErrUnwatched by contract)", runtime.GOOS)
 	}
