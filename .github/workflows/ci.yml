@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -42,7 +42,7 @@ jobs:
         shell: bash
         run: FSWATCH_STRESS=2s go test -run TestSourceStress ./...
 
-  # Every platform's files and tests compile, whichever one the tests ran on.
+  # Check the supported targets with the module's minimum Go version.
   cross:
     runs-on: ubuntu-latest
     steps:
@@ -51,7 +51,10 @@ jobs:
         with:
           go-version-file: go.mod
       - run: |
-          for p in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64; do
-            GOOS=${p%/*} GOARCH=${p#*/} go vet ./...
-            GOOS=${p%/*} GOARCH=${p#*/} go test -c -o /dev/null ./...
+          for p in linux/amd64 linux/arm64 linux/386 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64 js/wasm wasip1/wasm; do
+            export GOOS=${p%/*} GOARCH=${p#*/}
+            go vet ./...
+            if [ "$GOARCH" != wasm ]; then
+              go test -c -o /dev/null ./...
+            fi
           done

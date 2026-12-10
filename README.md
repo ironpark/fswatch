@@ -2,8 +2,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/ironpark/fswatch.svg)](https://pkg.go.dev/github.com/ironpark/fswatch)
 
-A file watcher for Go in which a scan is the truth and the operating
-system's notifications only wake it. No cgo.
+A file watcher for Go 1.25 and later. Works with cgo disabled.
 
 ```sh
 go get github.com/ironpark/fswatch
@@ -26,34 +25,52 @@ for b := range w.Batches(ctx) {
 }
 ```
 
-## How it works
+## Choosing a watcher
 
-What decides that a path changed is a scan: a stat of every path in the
-set, compared with the last. It is indifferent to how a program saves — a
-write in place, a rename over the old file, a delete followed by a create —
-and an event that is late, doubled, coalesced or about some other path does
-no harm, because events never decide by themselves what changed.
+Use **`Watcher`** when you need to know which paths changed. It compares file
+metadata across scans and reports `Create`, `Write` and `Remove`. Notifications
+wake the scan. Periodic safety scans catch missed notifications, and polling
+takes over when notifications are unavailable.
 
-| Platform | What wakes the scan |
-| --- | --- |
-| macOS | FSEvents with file-level events, called through purego |
-| Linux | inotify, one watch per directory; falls back to polling when watches run out |
-| Windows | ReadDirectoryChangesW on one I/O completion port |
-| elsewhere | polling |
+Use **`Tree`** when your application already discovers changes itself, for
+example by running `git status`. It reports which watched roots need a
+refresh and keeps no per-file state. If the OS drops events, `TreeBatch.Lost`
+is set and the batch includes every root. If watches are unavailable,
+`Tree.Run` returns an error matching `fswatch.ErrUnwatched` so the caller
+can poll.
 
-- Changes found close together are gathered and sent as one `Batch` of
-  `Create`, `Write` and `Remove` events.
-- A file caught empty or still changing is looked at again before it is
-  reported, so a truncate-then-write save is not seen half done.
-- An `Options.Content` hook can say whether an edit changed anything that
-  matters to the caller; such an edit is reported with `Event.Same` set.
-- `Ignore` is a ready-made filter: editor temporary files, version control
-  directories, `node_modules`, and optionally what git ignores.
-- `Tree` watches a whole directory tree on notifications alone, keeping no
-  path, for a caller that only needs to be woken.
+## Watching files in v0.5
 
-The [package documentation](https://pkg.go.dev/github.com/ironpark/fswatch)
-has the details.
+- Range over `w.Batches(ctx)` to receive changes sorted by path, each path
+  once per batch. Breaking out of the loop stops the watcher.
+- `DefaultIgnore()` skips editor backups, version control directories and
+  `node_modules`. Use `NewIgnore(IgnoreOptions{Defaults: true, Git: true})`
+  to also apply Git's ignore rules. Both watchers reload the rules when a
+  watched `.gitignore` changes.
+- Set `Options.Content.Match` to select files and `Content.Sum` to fingerprint
+  the bytes that matter. A write with the same fingerprint sets `Event.Same`.
+  A positive `Content.MaxSize` caps the file size in bytes for this comparison.
+  Larger files still report writes with `Same` false.
+- Call `w.Sync(ctx)` before acting on files to scan now and collect pending
+  changes. It also works without a running watcher.
+- Read `w.Stats()` for the current mode, root and path counts, last scan
+  duration and the error that triggered a fallback to polling.
+- Zero durations select defaults. Set `Settle`, `Steady` or `Sweep` to
+  `fswatch.Disabled` to turn off batching delays, rechecks of empty or
+  changing files, or periodic safety scans, respectively.
+
+## Platform backends
+
+| Platform | Watcher | Tree |
+| --- | --- | --- |
+| macOS | FSEvents via purego | FSEvents subtree watches |
+| Linux | inotify, one watch per directory | inotify, bounded by `TreeOptions.MaxDirs` |
+| Windows | ReadDirectoryChangesW on an I/O completion port | ReadDirectoryChangesW subtree watches |
+| FreeBSD, OpenBSD, NetBSD | Polling | `ErrUnwatched` |
+| `js/wasm`, `wasip1/wasm` | Polling | `ErrUnwatched` |
+| Other platforms without native notifications | Polling | `ErrUnwatched` |
+
+See the [package documentation](https://pkg.go.dev/github.com/ironpark/fswatch).
 
 fswatch was written for the `ggui dev` command of
 [ggui](https://github.com/ironpark/ggui) and lived in that repository as

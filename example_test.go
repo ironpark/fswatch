@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"time"
 
@@ -58,4 +59,70 @@ func Example() {
 	}
 	// Output:
 	// create notes.txt
+}
+
+// Stop watching after the first batch.
+func ExampleWatcher_Batches() {
+	dir, err := os.MkdirTemp("", "fswatch-batches")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+
+	path := filepath.Join(dir, "notes.txt")
+	w := fswatch.New(fswatch.Options{})
+	w.Add(path)
+	if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
+		panic(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for batch := range w.Batches(ctx) {
+		for _, event := range batch.Changes {
+			fmt.Println(event.Op, filepath.Base(event.Path))
+		}
+		break
+	}
+	// Output:
+	// create notes.txt
+}
+
+// Add project-specific patterns to the default ignore rules.
+func ExampleNewIgnore() {
+	ignore, err := fswatch.NewIgnore(fswatch.IgnoreOptions{
+		Defaults: true,
+		Patterns: []string{"*.log"},
+	})
+	if err != nil {
+		panic(err)
+	}
+	for _, name := range []string{"notes.txt~", "build.log", "main.go"} {
+		fmt.Println(name, ignore.Ignore(name, false))
+	}
+	// Output:
+	// notes.txt~ true
+	// build.log true
+	// main.go false
+}
+
+// Watch until interrupted and print the roots that need refreshing.
+func ExampleTree() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	tree := fswatch.NewTree(fswatch.TreeOptions{Ignore: fswatch.DefaultIgnore()})
+	tree.Add(".")
+	out := make(chan fswatch.TreeBatch)
+	go func() {
+		defer close(out)
+		if err := tree.Run(ctx, out); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}()
+	for batch := range out {
+		for _, root := range batch.Dirs {
+			fmt.Println(root)
+		}
+	}
 }
