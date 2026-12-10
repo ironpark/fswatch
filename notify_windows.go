@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -32,10 +33,11 @@ const rdcwBufSize = 64 << 10
 const errorDirectory syscall.Errno = 267
 
 var (
-	_ source         = (*rdcw)(nil)
-	_ treeSource     = (*rdcw)(nil)
-	_ parentWatcher  = (*rdcw)(nil)
-	_ treeRootSource = (*rdcw)(nil)
+	_ source           = (*rdcw)(nil)
+	_ treeSource       = (*rdcw)(nil)
+	_ parentWatcher    = (*rdcw)(nil)
+	_ treeRootSource   = (*rdcw)(nil)
+	_ pathFilterSetter = (*rdcw)(nil)
 )
 
 // winLongPath adds the Windows extended-length prefix (\\?\ or \\?\UNC\) when
@@ -74,6 +76,9 @@ type rdcw struct {
 	queue
 	port      syscall.Handle
 	recursive bool
+	// filter, when set, drops paths in loop before they are queued; see
+	// pathFilterSetter.
+	filter atomic.Pointer[func(string) bool]
 
 	mu         sync.Mutex
 	dirs       map[*syscall.Overlapped]*rdcwDir
@@ -148,6 +153,14 @@ func newSource(recursive bool, _ func(string) bool) (source, error) {
 	}
 	go s.loop()
 	return s, nil
+}
+
+func (s *rdcw) setPathFilter(fn func(string) bool) {
+	if fn == nil {
+		s.filter.Store(nil)
+		return
+	}
+	s.filter.Store(&fn)
 }
 
 func (s *rdcw) watchesSubtrees() bool             { return s.recursive }
@@ -469,8 +482,23 @@ func (s *rdcw) loop() {
 			s.lost()
 			continue
 		}
+		if fp := s.filter.Load(); fp != nil {
+			events = filterPaths(events, *fp)
+		}
 		s.pushBatch(events)
 	}
+}
+
+// filterPaths drops, in place, the paths fn reports true for.
+func filterPaths(paths []string, fn func(string) bool) []string {
+	kept := paths[:0]
+	for _, p := range paths {
+		if !fn(p) {
+			kept = append(kept, p)
+		}
+	}
+	clear(paths[len(kept):])
+	return kept
 }
 
 // parseNotify returns the paths named by the FILE_NOTIFY_INFORMATION

@@ -38,7 +38,7 @@ func statResult(path string) (stamp, bool) {
 		flags |= stampRegular
 		size = st.Size
 	}
-	return stamp{modSec: sec, size: size, modNsec: nsec, flags: flags}, true
+	return stamp{modSec: sec, size: size, ino: uint64(st.Ino), modNsec: nsec, flags: flags}, true
 }
 
 // isDir reports whether path is a directory, not following a link.

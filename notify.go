@@ -310,3 +310,94 @@ func within(dir, path string) bool {
 	}
 	return strings.HasSuffix(dir, string(filepath.Separator)) || path[len(dir)] == filepath.Separator
 }
+
+// A pathFilterSetter is a source (FSEvents on macOS, ReadDirectoryChangesW
+// on Windows) that follows whole trees and so is told of every path below
+// its roots, wanted or not. setPathFilter gives it fn, asked on the
+// callback's own thread about each path before it is queued: true drops
+// the path, so that a burst below an ignored directory such as
+// node_modules neither wakes the watcher nor overflows the queue into a
+// full rescan. fn must not block, take locks the watcher holds, or make
+// system calls; nil filters nothing.
+type pathFilterSetter interface {
+	setPathFilter(fn func(path string) bool)
+}
+
+// rootSnapshot is an immutable, sorted, cleaned list of roots that a path
+// filter reads without a lock; the loop that owns the source replaces it
+// whenever the roots change.
+type rootSnapshot struct {
+	p atomic.Pointer[[]string]
+}
+
+func (r *rootSnapshot) store(roots []string) {
+	rs := make([]string, 0, len(roots))
+	for _, d := range roots {
+		if d != "" {
+			rs = append(rs, filepath.Clean(d))
+		}
+	}
+	slices.Sort(rs)
+	rs = slices.Compact(rs)
+	r.p.Store(&rs)
+}
+
+func (r *rootSnapshot) load() []string {
+	if p := r.p.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// fixedPatternFilter returns a path filter for a pathFilterSetter that
+// drops a path when one of ig's fixed patterns matches an element of it
+// below the most specific root in roots. It uses ig.patterns alone, which
+// never change, never the fallback patterns, the directories or git, so it
+// takes no lock and makes no system call, and what it drops the watcher
+// would ignore whatever else changed. It keeps a root itself, a path
+// below no root, a path that holds a root below it (a root's parent
+// watched for the root appearing), and a git ignore rules file, which
+// resets the rules when it changes even inside an ignored .git. It
+// returns nil when ig has no fixed patterns.
+func fixedPatternFilter(ig *Ignore, roots *rootSnapshot) func(path string) bool {
+	if ig == nil || ig.patterns.empty() {
+		return nil
+	}
+	ps := &ig.patterns
+	git := ig.usesGit()
+	return func(p string) bool {
+		if p == "" {
+			return false
+		}
+		rs := roots.load()
+		if len(rs) == 0 {
+			return false
+		}
+		p = filepath.Clean(p)
+		best := bestRoot(rs, p)
+		if best == "" {
+			return false
+		}
+		rel, ok := relBelow(best, p)
+		if !ok || rel == "" || !ps.matchPath(rel) {
+			return false
+		}
+		if hasRootBelow(rs, p) {
+			return false
+		}
+		if git && isGitIgnoreFile(p) {
+			return false
+		}
+		return true
+	}
+}
+
+// hasRootBelow reports whether sorted rs holds a path strictly below p.
+func hasRootBelow(rs []string, p string) bool {
+	prefix := p
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	i, _ := slices.BinarySearch(rs, prefix)
+	return i < len(rs) && strings.HasPrefix(rs[i], prefix)
+}

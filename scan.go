@@ -22,11 +22,15 @@ const (
 )
 
 // stamp is what a scan compares: a path that differs in any of these has
-// changed. Pointer-free (24 bytes on 64-bit) so large file maps avoid
-// per-entry time.Location pointer slots.
+// changed. Pointer-free (32 bytes on 64-bit) so large file maps avoid
+// per-entry time.Location pointer slots. ino is the file's inode number on
+// Unix (0 elsewhere), so a file atomically replaced by another renamed over
+// it with the same size and modification time, as cp -p, rsync -t or a tar
+// restore leave it, is still seen to have changed; a chmod keeps it.
 type stamp struct {
 	modSec  int64
 	size    int64
+	ino     uint64
 	modNsec int32
 	flags   uint8
 }

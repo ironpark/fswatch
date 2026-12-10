@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"os"
 	"path/filepath"
@@ -301,6 +302,12 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnwatched, err)
 	}
+	l := &treeLoop{t: t, src: src, pending: map[string]bool{}, ignoreSub: ignoreSub}
+	if pf, ok := src.(pathFilterSetter); ok {
+		if fn := fixedPatternFilter(t.ignoreRules(), &l.filterRoots); fn != nil {
+			pf.setPathFilter(fn)
+		}
+	}
 	if bs, ok := src.(batchSkipper); ok {
 		if ig := t.ignoreRules(); ig != nil && ig.usesGit() {
 			bs.setSkipBatch(func(dirs []string) []bool {
@@ -310,7 +317,6 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 	}
 	defer src.close()
 
-	l := &treeLoop{t: t, src: src, pending: map[string]bool{}, ignoreSub: ignoreSub}
 	if t.o.Settle > 0 {
 		l.timer = time.NewTimer(t.o.Settle)
 		l.timer.Stop()
@@ -354,6 +360,57 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 	}
 }
 
+// Batches runs t until ctx is done, the caller stops iterating, or the
+// system cannot follow the set, yielding each [TreeBatch]. It is a
+// range-over-func wrapper around [Tree.Run], as [Watcher.Batches] is
+// around [Watcher.Run]: however the loop ends, by break, by ctx, or by
+// Run failing, Run has returned and closed every handle it opened before
+// the range statement completes. errFn then returns what Run returned:
+// nil once ctx is done or the loop broke off, or an error wrapping
+// [ErrUnwatched], and the caller polls. errFn is safe to call from any
+// goroutine; before the sequence has run it returns nil, and each range
+// over the sequence runs Run anew and replaces what errFn returns.
+func (t *Tree) Batches(ctx context.Context) (batches iter.Seq[TreeBatch], errFn func() error) {
+	var mu sync.Mutex
+	var runErr error
+	batches = func(yield func(TreeBatch) bool) {
+		mu.Lock()
+		runErr = nil
+		mu.Unlock()
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		out := make(chan TreeBatch)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			err := t.Run(runCtx, out)
+			mu.Lock()
+			runErr = err
+			mu.Unlock()
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		for {
+			select {
+			case b := <-out:
+				if !yield(b) {
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}
+	errFn = func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return runErr
+	}
+	return batches, errFn
+}
+
 // treeLoop is the state of one [Tree.Run]: the source it follows, the
 // directories of the set it watches, the ones changed and not yet sent,
 // and the settle timer.
@@ -369,6 +426,9 @@ type treeLoop struct {
 	ignoreSub uint64
 	timer     *time.Timer
 	settle    <-chan time.Time // the timer's channel while it runs, else nil
+	// filterRoots is the roots as the source's path filter reads them,
+	// without a lock, from the system's callback thread.
+	filterRoots rootSnapshot
 }
 
 // rewatch has the source follow the directories Set gave last.
@@ -376,6 +436,7 @@ func (l *treeLoop) rewatch() error {
 	l.t.mu.Lock()
 	l.roots = l.t.roots
 	l.t.mu.Unlock()
+	l.filterRoots.store(l.roots)
 	if len(l.pending) > 0 {
 		for r := range l.pending {
 			if _, ok := slices.BinarySearch(l.roots, r); !ok {
