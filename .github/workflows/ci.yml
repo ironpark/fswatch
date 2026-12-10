@@ -51,7 +51,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: |
-          for p in linux/amd64 linux/arm64 linux/386 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64 js/wasm wasip1/wasm; do
+          for p in linux/amd64 linux/arm64 linux/386 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64 dragonfly/amd64 js/wasm wasip1/wasm; do
             export GOOS=${p%/*} GOARCH=${p#*/}
             go vet ./...
             if [ "$GOARCH" != wasm ]; then

@@ -41,12 +41,14 @@ can poll.
 
 ## Watching files in v0.5
 
-- Range over `w.Batches(ctx)` to receive changes sorted by path, each path
-  once per batch. Breaking out of the loop stops the watcher.
+- Range over `w.Batches(ctx)` (or `batches, errFn := tree.Batches(ctx)`) to
+  receive changes sorted by path, each path once per batch. Breaking out of
+  the loop stops the watcher cleanly.
 - `DefaultIgnore()` skips editor backups, version control directories and
   `node_modules`. Use `NewIgnore(IgnoreOptions{Defaults: true, Git: true})`
-  to also apply Git's ignore rules. Both watchers reload the rules when a
-  watched `.gitignore` changes.
+  to also apply Git's ignore rules (reusing a resident `git check-ignore`
+  process per work tree; call `ig.Close()` when done to stop it early). Both
+  watchers reload the rules when a watched `.gitignore` changes.
 - Set `Options.Content.Match` to select files and `Content.Sum` to fingerprint
   the bytes that matter. A write with the same fingerprint sets `Event.Same`.
   A positive `Content.MaxSize` caps the file size in bytes for this comparison.
@@ -66,7 +68,7 @@ can poll.
 | macOS | FSEvents via purego | FSEvents subtree watches |
 | Linux | inotify, one watch per directory | inotify, bounded by `TreeOptions.MaxDirs` |
 | Windows | ReadDirectoryChangesW on an I/O completion port | ReadDirectoryChangesW subtree watches |
-| FreeBSD, OpenBSD, NetBSD | Polling | `ErrUnwatched` |
+| FreeBSD, OpenBSD, NetBSD, DragonFlyBSD | kqueue (`EVFILT_VNODE` on directories and direct files; falls back to polling on fd exhaustion) | kqueue, bounded by `TreeOptions.MaxDirs` and open fd limits |
 | `js/wasm`, `wasip1/wasm` | Polling | `ErrUnwatched` |
 | Other platforms without native notifications | Polling | `ErrUnwatched` |
 

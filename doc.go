@@ -28,6 +28,10 @@
 //   - Windows: ReadDirectoryChangesW on the fewest directories whose trees
 //     hold the set, on one I/O completion port. A read that overflowed its
 //     buffer, which completes with no records, has everything rescanned.
+//   - FreeBSD, OpenBSD, NetBSD, DragonFlyBSD: kqueue (EVFILT_VNODE) on
+//     watched directories and their direct regular files; running out of
+//     file descriptors (EMFILE/ENFILE) falls back to polling (or returns
+//     [ErrUnwatched] in [Tree]).
 //
 // A slow scan runs every [Options.Sweep] whatever the system says, to
 // catch a notification that never came, as on some network file systems;
