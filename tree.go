@@ -290,7 +290,10 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 	if ig := t.ignoreRules(); ig != nil {
 		subID, unsub := ig.onReset(t.notifyChanged)
 		ignoreSub = subID
-		defer unsub()
+		defer func() {
+			unsub()
+			ig.stopIdle()
+		}()
 	}
 	open := t.newSource
 	if open == nil {

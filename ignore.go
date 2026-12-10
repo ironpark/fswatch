@@ -1630,6 +1630,7 @@ type gitWorker struct {
 	timer   *time.Timer
 
 	closeOnce sync.Once
+	exited    atomic.Bool
 }
 
 func newGitPool() *gitPool {
@@ -1806,6 +1807,36 @@ func (p *gitPool) reset(closed bool) {
 	}
 }
 
+// stopIdle stops idle resident git processes without closing the pool,
+// releasing directory handles (e.g. on Windows) when a Watcher or Tree
+// stops running while keeping the Ignore reusable for future Runs.
+func (ig *Ignore) stopIdle() {
+	if ig == nil || ig.pool == nil {
+		return
+	}
+	ig.pool.stopIdle()
+}
+
+func (p *gitPool) stopIdle() {
+	p.mu.Lock()
+	var idle []*gitWorker
+	for w := range p.live {
+		if w.busy {
+			continue
+		}
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+		delete(p.live, w)
+		idle = append(idle, w)
+	}
+	clear(p.idle)
+	p.mu.Unlock()
+	for _, w := range idle {
+		w.close()
+	}
+}
+
 // close stops w and reaps it. Only w's owner, or the pool once w is no
 // longer idle nor busy, calls it.
 func (w *gitWorker) close() {
@@ -1813,6 +1844,7 @@ func (w *gitWorker) close() {
 		_ = w.stdin.Close()
 		_ = w.cmd.Process.Kill()
 		_ = w.cmd.Wait()
+		w.exited.Store(true)
 		gitWorkersLive.Add(-1)
 	})
 }

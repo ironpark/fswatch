@@ -496,6 +496,7 @@ func TestBatchedGitScanMultiSubdirAndNestedRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ig.Close() })
 	w := New(Options{NoNotify: true, Recursive: true, Ignore: ig})
 	w.Add(repo, outside)
 	if _, err := w.Sync(context.Background()); err != nil {

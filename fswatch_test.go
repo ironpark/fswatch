@@ -989,6 +989,7 @@ func TestGitIgnoreAutoResetAndRescan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ig.Close() })
 	w := New(Options{NoNotify: true, Recursive: true, Ignore: ig})
 	w.Add(root)
 	// root, .gitignore, main.go (generated/ is ignored)
@@ -1764,6 +1765,7 @@ func TestExternalIgnoreResetWakesWatcher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ig.Close() })
 	src := newFakeSource()
 	w := New(Options{Recursive: true, Ignore: ig, Sweep: Disabled, Settle: Disabled, Steady: Disabled})
 	withFake(w, src)

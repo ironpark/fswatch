@@ -1225,6 +1225,7 @@ func (w *Watcher) Run(ctx context.Context, out chan<- Batch) {
 		w.mu.Unlock()
 		defer func() {
 			unsub()
+			ig.stopIdle()
 			w.mu.Lock()
 			w.ignoreSub = 0
 			w.mu.Unlock()

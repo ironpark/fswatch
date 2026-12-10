@@ -247,5 +247,6 @@ func BenchmarkAddGitSubdirs(b *testing.B) {
 		w := New(Options{NoNotify: true, Recursive: true, Ignore: ig})
 		w.Add(root)
 		_, _ = w.Sync(context.Background())
+		_ = ig.Close()
 	}
 }

@@ -1072,6 +1072,12 @@ func TestIgnoreCacheGenerations(t *testing.T) {
 
 // processDone reports whether w's process exited and was reaped.
 func processDone(w *gitWorker) bool {
+	if !w.exited.Load() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
 	return errors.Is(w.cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone)
 }
 
