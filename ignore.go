@@ -1,14 +1,17 @@
 package fswatch
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -223,16 +226,30 @@ type Ignore struct {
 	// beforeCache, when set, is called just before git results or tops are
 	// cached; for tests.
 	beforeCache func()
+	// pool keeps a git check-ignore process per work tree between
+	// queries; nil without git.
+	pool *gitPool
+	// gitTimeout, when set, replaces gitCallTimeout; for tests.
+	gitTimeout time.Duration
 
-	mu      sync.Mutex
-	cache   map[cacheKey]bool // git's answers, keyed by normalized path and isDir
-	tops    map[string]string // a normalized directory's git work tree, or ""
-	nextSub uint64
-	subs    map[uint64]func()
+	mu sync.Mutex
+	// git's answers, keyed by normalized path and isDir, in two
+	// generations: cache is filled until it holds ignoreCacheMax/2
+	// answers, then becomes prevCache, so the answers used recently
+	// survive while the total stays bounded.
+	cache     map[cacheKey]bool
+	prevCache map[cacheKey]bool
+	tops      map[string]string // a normalized directory's git work tree, or ""
+	nextSub   uint64
+	subs      map[uint64]func()
 }
 
-// ignoreCacheMax bounds the answers kept; past it they are forgotten.
+// ignoreCacheMax bounds the answers kept, across both cache generations;
+// past it the older generation is forgotten.
 const ignoreCacheMax = 50000
+
+// gitCallTimeout bounds one git check-ignore query.
+const gitCallTimeout = 5 * time.Second
 
 // gitBatchChunk bounds the number of entries sent to a single git check-ignore
 // invocation so large trees stay well within buffer and timeout budgets.
@@ -283,9 +300,32 @@ func NewIgnore(opts IgnoreOptions) (*Ignore, error) {
 		ig.git, err = exec.LookPath("git")
 		if err != nil {
 			ig.logf("git not found on PATH; using fallback ignore rules")
+		} else {
+			ig.pool = newGitPool()
+			// Stop the resident git processes of an Ignore dropped without
+			// Close. The pool does not refer back to ig.
+			runtime.AddCleanup(ig, func(p *gitPool) { p.reset(true) }, ig.pool)
 		}
 	}
 	return ig, nil
+}
+
+// Close stops the git check-ignore processes ig keeps running between
+// queries, which otherwise stop on their own after a few idle seconds.
+// ig stays usable: git is then asked with a process per query. Close
+// may be called more than once, and always returns nil.
+func (ig *Ignore) Close() error {
+	if ig != nil && ig.pool != nil {
+		ig.pool.reset(true)
+	}
+	return nil
+}
+
+func (ig *Ignore) callTimeout() time.Duration {
+	if ig.gitTimeout > 0 {
+		return ig.gitTimeout
+	}
+	return gitCallTimeout
 }
 
 // DefaultIgnore returns rules that leave out [DefaultPatterns].
@@ -350,8 +390,14 @@ func (ig *Ignore) resetFrom(skipID uint64) {
 	if ig == nil {
 		return
 	}
+	// Stop the resident git processes first, as they may hold the old
+	// rules, so no answer cached under the new generation comes from one.
+	if ig.pool != nil {
+		ig.pool.reset(false)
+	}
 	ig.mu.Lock()
 	ig.cache = map[cacheKey]bool{}
+	ig.prevCache = nil
 	ig.tops = map[string]string{}
 	ig.gen.Add(1)
 	var notify []func()
@@ -533,7 +579,7 @@ func (ig *Ignore) ignoredEntries(root, dir string, names []string, isDirs []bool
 	ig.mu.Lock()
 	dirTop, haveDirTop := ig.tops[absDir]
 	for _, i := range pending {
-		if v, ok := ig.cache[keys[i]]; ok {
+		if v, ok := ig.cachedLocked(keys[i]); ok {
 			out[i] = v
 		} else {
 			uncached = append(uncached, i)
@@ -804,7 +850,7 @@ func (ig *Ignore) scanDirsGitCtx(ctx context.Context, dirs []dirRoot) []dirListi
 	ig.mu.Lock()
 	for i := range pending {
 		e := pending[i]
-		if v, ok := ig.cache[e.key]; ok {
+		if v, ok := ig.cachedLocked(e.key); ok {
 			if !v {
 				addEntry(e.dirIdx, e.name, e.key.path, e.isDir)
 			}
@@ -1041,7 +1087,7 @@ func (ig *Ignore) classify(root, absRoot string, paths []string, isDirs []bool, 
 	ig.mu.Lock()
 	for _, i := range pending {
 		k := keys[i]
-		if v, ok := ig.cache[k]; ok {
+		if v, ok := ig.cachedLocked(k); ok {
 			out[i] = v
 			continue
 		}
@@ -1080,6 +1126,40 @@ func (ig *Ignore) resolveTops(needTop []int, keys []cacheKey, patPaths []string,
 	return ask
 }
 
+// cachedLocked returns git's cached answer for k, moving an answer from
+// the older generation into the newer one. ig.mu must be held.
+func (ig *Ignore) cachedLocked(k cacheKey) (ignored, ok bool) {
+	if ignored, ok = ig.cache[k]; ok {
+		return ignored, true
+	}
+	if ignored, ok = ig.prevCache[k]; ok {
+		delete(ig.prevCache, k)
+		if len(ig.cache) >= ignoreCacheMax/2 {
+			ig.rotateCacheLocked(0)
+		}
+		ig.cache[k] = ignored
+	}
+	return ignored, ok
+}
+
+// hasCachedLocked reports whether k has a cached answer, without moving
+// it between generations. ig.mu must be held.
+func (ig *Ignore) hasCachedLocked(k cacheKey) bool {
+	if _, ok := ig.cache[k]; ok {
+		return true
+	}
+	_, ok := ig.prevCache[k]
+	return ok
+}
+
+// rotateCacheLocked makes the newer cache generation the older one,
+// forgetting the older, and starts an empty one sized for n answers.
+// ig.mu must be held.
+func (ig *Ignore) rotateCacheLocked(n int) {
+	ig.prevCache = ig.cache
+	ig.cache = make(map[cacheKey]bool, min(n, ignoreCacheMax/2))
+}
+
 func (ig *Ignore) cacheResults(gen uint64, results map[cacheKey]bool) {
 	if len(results) == 0 {
 		return
@@ -1089,24 +1169,16 @@ func (ig *Ignore) cacheResults(gen uint64, results map[cacheKey]bool) {
 	}
 	ig.mu.Lock()
 	if ig.gen.Load() == gen {
-		if len(results) > ignoreCacheMax {
-			// Single batch exceeds total budget; keep bounded entries only.
-			ig.cache = make(map[cacheKey]bool, ignoreCacheMax)
-			n := 0
-			for k, v := range results {
-				if n >= ignoreCacheMax {
-					break
-				}
-				ig.cache[k] = v
-				n++
+		const half = ignoreCacheMax / 2
+		if ig.cache == nil || len(ig.cache)+len(results) > half {
+			ig.rotateCacheLocked(len(results))
+		}
+		// A single batch larger than a generation keeps only what fits.
+		for k, v := range results {
+			if len(ig.cache) >= half {
+				break
 			}
-		} else {
-			if len(ig.cache)+len(results) > ignoreCacheMax {
-				ig.cache = map[cacheKey]bool{}
-			}
-			for k, v := range results {
-				ig.cache[k] = v
-			}
+			ig.cache[k] = v
 		}
 	}
 	ig.mu.Unlock()
@@ -1203,7 +1275,7 @@ func (ig *Ignore) uncachedSiblings(root, absRoot string, items []cacheKey) []cac
 		}
 		ig.mu.Lock()
 		for _, k := range candidates {
-			if _, ok := ig.cache[k]; !ok {
+			if !ig.hasCachedLocked(k) {
 				out = append(out, k)
 			}
 		}
@@ -1356,22 +1428,54 @@ func (ig *Ignore) checkIgnoreCtx(ctx context.Context, top string, items []cacheK
 		return nil
 	}
 
-	out, exitCode, err := ig.runCheckIgnoreCtx(ctx, top, specs)
-	if err == nil {
-		results := make(map[cacheKey]bool, len(items))
-		ig.recordIgnored(specs, out, bySpec, results)
-		return results
+	results := make(map[cacheKey]bool, len(items))
+	rest := specs
+	if n, used, err := ig.checkIgnoreWorker(ctx, top, specs, bySpec, results); used {
+		if n == len(specs) {
+			return results
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, errGitTimeout) {
+			ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
+			return results
+		}
+		// The process ended early, as git does on a pathspec beyond a
+		// symbolic link or in a broken repository: keep its answers and
+		// ask about the rest one process at a time, isolating bad paths.
+		rest = specs[n:]
+	}
+	if !ig.checkIgnoreOnce(ctx, top, rest, bySpec, results) && ig.pool != nil {
+		ig.pool.disable(top)
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
+	return results
+}
+
+// checkIgnoreOnce asks git about specs with a process for the query,
+// recording its answers in results. Where the batch fails with status
+// 128 it probes the work tree, and if that answers, bisects the batch
+// to isolate the paths git refuses. It reports false when git cannot be
+// used in top at all.
+func (ig *Ignore) checkIgnoreOnce(ctx context.Context, top string, specs []string, bySpec map[string][]cacheKey, results map[cacheKey]bool) bool {
+	out, exitCode, err := ig.runCheckIgnoreCtx(ctx, top, specs)
+	if err == nil {
+		ig.recordIgnored(specs, out, bySpec, results)
+		return true
+	}
+	if ctx.Err() != nil {
+		return true
+	}
 	if exitCode != 128 {
 		ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
-		return nil
+		return false
 	}
 	if len(specs) == 1 {
 		ig.logf("git check-ignore in %s failed for %q: %v; using fallback ignore rules", top, specs[0], err)
-		return nil
+		return true
 	}
 	// Exit 128 may mean the whole repository is unusable, or only one bad
 	// pathspec (e.g. beyond a symlink) poisoned the batch. Probe "." first
@@ -1380,13 +1484,12 @@ func (ig *Ignore) checkIgnoreCtx(ctx context.Context, top string, items []cacheK
 		if ctx.Err() == nil {
 			ig.logf("git check-ignore in %s failed: %v; using fallback ignore rules", top, err)
 		}
-		return nil
+		return false
 	}
-	results := make(map[cacheKey]bool, len(items))
 	mid := len(specs) / 2
 	ig.checkIgnoreBisectCtx(ctx, top, specs[:mid], bySpec, results)
 	ig.checkIgnoreBisectCtx(ctx, top, specs[mid:], bySpec, results)
-	return results
+	return true
 }
 
 func (ig *Ignore) checkIgnoreBisectCtx(ctx context.Context, top string, specs []string, bySpec map[string][]cacheKey, results map[cacheKey]bool) {
@@ -1425,7 +1528,7 @@ func (ig *Ignore) runCheckIgnoreCtx(ctx context.Context, top string, specs []str
 		in.WriteString(spec)
 		in.WriteByte(0)
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, ig.callTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, ig.git, "-C", top, "check-ignore", "--stdin", "-z")
 	configureGitCmd(cmd)
@@ -1462,4 +1565,352 @@ func (ig *Ignore) recordIgnored(specs []string, out []byte, bySpec map[string][]
 			}
 		}
 	}
+}
+
+// Resident git check-ignore processes.
+//
+// Rather than start git for every batch, an Ignore keeps per work tree a
+// "git check-ignore --stdin -z -v -n" process, writes each batch's paths
+// to it, and reads one answer per path: four NUL-terminated fields,
+// source, line, pattern and the path as written, with an empty pattern
+// for a path no rule matches and a pattern starting with "!" for one a
+// negated rule keeps. git flushes each answer to a pipe as it is made.
+//
+// A process is stopped when it was idle for gitWorkerIdle, after
+// gitWorkerMaxAge, on Reset and Close, and when a query fails, times out
+// or is canceled; the paths it did not answer are then asked one process
+// per query, as without the pool.
+
+const (
+	// gitWorkerIdle is how long a resident process may sit unused.
+	gitWorkerIdle = 5 * time.Second
+	// gitWorkerMaxAge bounds how long a process, which reads the index
+	// and configuration once, is reused.
+	gitWorkerMaxAge = time.Minute
+	// gitWorkerMaxIdle bounds the idle processes kept per work tree.
+	gitWorkerMaxIdle = 2
+	// gitWorkersMax bounds the resident processes of all Ignores.
+	gitWorkersMax = 32
+)
+
+var (
+	gitWorkersLive atomic.Int64
+
+	errGitTimeout  = errors.New("git check-ignore timed out")
+	errGitProtocol = errors.New("git check-ignore answered out of order")
+)
+
+// gitPool holds an Ignore's resident git processes. It does not refer to
+// the Ignore, so that one dropped without Close can be cleaned up.
+type gitPool struct {
+	// idleFor, when set, replaces gitWorkerIdle; for tests.
+	idleFor time.Duration
+	spawned atomic.Int64 // processes started; for tests
+
+	mu       sync.Mutex
+	gen      uint64 // advanced by reset; a process of an older one is not reused
+	closed   bool
+	idle     map[string][]*gitWorker // by work tree
+	live     map[*gitWorker]struct{} // idle and busy
+	noWorker map[string]bool         // work trees where git cannot be used
+}
+
+type gitWorker struct {
+	pool    *gitPool
+	top     string
+	gen     uint64
+	started time.Time
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	out     *bufio.Reader
+
+	// Guarded by pool.mu.
+	busy    bool
+	idleSeq uint64
+	timer   *time.Timer
+
+	closeOnce sync.Once
+}
+
+func newGitPool() *gitPool {
+	return &gitPool{
+		idle: map[string][]*gitWorker{},
+		live: map[*gitWorker]struct{}{},
+	}
+}
+
+// acquire returns a process for top, started with git if none is idle,
+// or nil when the pool cannot provide one.
+func (p *gitPool) acquire(git, top string) *gitWorker {
+	p.mu.Lock()
+	if p.closed || p.noWorker[top] {
+		p.mu.Unlock()
+		return nil
+	}
+	if l := p.idle[top]; len(l) > 0 {
+		w := l[len(l)-1]
+		l[len(l)-1] = nil
+		if len(l) == 1 {
+			delete(p.idle, top)
+		} else {
+			p.idle[top] = l[:len(l)-1]
+		}
+		w.busy = true
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+		p.mu.Unlock()
+		return w
+	}
+	gen := p.gen
+	p.mu.Unlock()
+
+	if gitWorkersLive.Add(1) > gitWorkersMax {
+		gitWorkersLive.Add(-1)
+		return nil
+	}
+	w, err := p.start(git, top)
+	if err != nil {
+		gitWorkersLive.Add(-1)
+		return nil
+	}
+	w.gen = gen
+	p.mu.Lock()
+	if p.closed || p.gen != gen {
+		// Reset or Close ran while it started: it may hold old rules.
+		p.mu.Unlock()
+		w.close()
+		return nil
+	}
+	w.busy = true
+	p.live[w] = struct{}{}
+	p.mu.Unlock()
+	return w
+}
+
+func (p *gitPool) start(git, top string) (*gitWorker, error) {
+	cmd := exec.Command(git, "-C", top, "check-ignore", "--stdin", "-z", "-v", "-n")
+	configureGitCmd(cmd)
+	cmd.Env = append(os.Environ(), "GIT_FLUSH=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p.spawned.Add(1)
+	return &gitWorker{
+		pool:    p,
+		top:     top,
+		started: time.Now(),
+		cmd:     cmd,
+		stdin:   stdin,
+		out:     bufio.NewReaderSize(stdout, 64<<10),
+	}, nil
+}
+
+// release returns w after a query, keeping it for the next one if
+// healthy and still current, and stopping it otherwise.
+func (p *gitPool) release(w *gitWorker, healthy bool) {
+	p.mu.Lock()
+	w.busy = false
+	if healthy && !p.closed && w.gen == p.gen &&
+		time.Since(w.started) < gitWorkerMaxAge && len(p.idle[w.top]) < gitWorkerMaxIdle {
+		p.idle[w.top] = append(p.idle[w.top], w)
+		w.idleSeq++
+		seq := w.idleSeq
+		d := p.idleFor
+		if d <= 0 {
+			d = gitWorkerIdle
+		}
+		w.timer = time.AfterFunc(d, func() { p.expire(w, seq) })
+		p.mu.Unlock()
+		return
+	}
+	delete(p.live, w)
+	p.mu.Unlock()
+	w.close()
+}
+
+// expire stops w if it is still idle since the release numbered seq.
+func (p *gitPool) expire(w *gitWorker, seq uint64) {
+	p.mu.Lock()
+	if w.busy || w.idleSeq != seq || !p.removeIdleLocked(w) {
+		p.mu.Unlock()
+		return
+	}
+	delete(p.live, w)
+	p.mu.Unlock()
+	w.close()
+}
+
+func (p *gitPool) removeIdleLocked(w *gitWorker) bool {
+	l := p.idle[w.top]
+	i := slices.Index(l, w)
+	if i < 0 {
+		return false
+	}
+	l = slices.Delete(l, i, i+1)
+	if len(l) == 0 {
+		delete(p.idle, w.top)
+	} else {
+		p.idle[w.top] = l
+	}
+	return true
+}
+
+// disable stops using resident processes in top until the next reset.
+func (p *gitPool) disable(top string) {
+	p.mu.Lock()
+	if p.noWorker == nil {
+		p.noWorker = map[string]bool{}
+	}
+	p.noWorker[top] = true
+	p.mu.Unlock()
+}
+
+// reset stops every process: idle ones at once, busy ones by killing
+// them so their query falls back, their owner then reaping them. With
+// closed, no process is started again.
+func (p *gitPool) reset(closed bool) {
+	p.mu.Lock()
+	p.gen++
+	if closed {
+		p.closed = true
+	}
+	var idle, busy []*gitWorker
+	for w := range p.live {
+		if w.busy {
+			busy = append(busy, w)
+			continue
+		}
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+		delete(p.live, w)
+		idle = append(idle, w)
+	}
+	clear(p.idle)
+	p.noWorker = nil
+	p.mu.Unlock()
+	for _, w := range busy {
+		_ = w.cmd.Process.Kill()
+	}
+	for _, w := range idle {
+		w.close()
+	}
+}
+
+// close stops w and reaps it. Only w's owner, or the pool once w is no
+// longer idle nor busy, calls it.
+func (w *gitWorker) close() {
+	w.closeOnce.Do(func() {
+		_ = w.stdin.Close()
+		_ = w.cmd.Process.Kill()
+		_ = w.cmd.Wait()
+		gitWorkersLive.Add(-1)
+	})
+}
+
+// query writes specs to w and reads its answers in order, calling
+// record for each. It returns how many specs were answered, with an
+// error if not all were or w cannot be reused. On ctx's cancelation or
+// after timeout, w is killed at once.
+func (w *gitWorker) query(ctx context.Context, specs []string, timeout time.Duration, record func(i int, ignored bool)) (n int, err error) {
+	size := 0
+	for _, spec := range specs {
+		size += len(spec) + 1
+	}
+	in := make([]byte, 0, size)
+	for _, spec := range specs {
+		in = append(in, spec...)
+		in = append(in, 0)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	proc := w.cmd.Process
+	stop := context.AfterFunc(runCtx, func() { _ = proc.Kill() })
+
+	// Write while reading: git answers as it reads, and would block on a
+	// full stdout pipe if its answers were not drained.
+	written := make(chan error, 1)
+	go func() {
+		_, err := w.stdin.Write(in)
+		written <- err
+	}()
+
+	n, err = w.read(specs, record)
+	if !stop() && err == nil {
+		// Killed after answering: the answers stand, the process does not.
+		err = context.Cause(runCtx)
+	}
+	if err != nil {
+		// Unblock the writer, if git stopped reading.
+		_ = proc.Kill()
+	}
+	if werr := <-written; err == nil && werr != nil {
+		err = werr
+	}
+	if err != nil && n < len(specs) {
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case runCtx.Err() != nil:
+			err = errGitTimeout
+		}
+	}
+	return n, err
+}
+
+func (w *gitWorker) read(specs []string, record func(i int, ignored bool)) (int, error) {
+	for i, spec := range specs {
+		var ignored bool
+		for f := range 4 {
+			field, err := w.out.ReadSlice(0)
+			if err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return i, err
+			}
+			field = field[:len(field)-1]
+			switch f {
+			case 2: // pattern
+				ignored = len(field) > 0 && field[0] != '!'
+			case 3: // path, as written
+				if string(field) != spec {
+					return i, errGitProtocol
+				}
+			}
+		}
+		record(i, ignored)
+	}
+	return len(specs), nil
+}
+
+// checkIgnoreWorker asks a resident process of top about specs,
+// recording its answers in results. used reports whether one was asked;
+// n is how many specs it answered.
+func (ig *Ignore) checkIgnoreWorker(ctx context.Context, top string, specs []string, bySpec map[string][]cacheKey, results map[cacheKey]bool) (n int, used bool, err error) {
+	p := ig.pool
+	if p == nil || ig.git == "" {
+		return 0, false, nil
+	}
+	w := p.acquire(ig.git, top)
+	if w == nil {
+		return 0, false, nil
+	}
+	n, err = w.query(ctx, specs, ig.callTimeout(), func(i int, ignored bool) {
+		for _, k := range bySpec[specs[i]] {
+			results[k] = ignored
+		}
+	})
+	p.release(w, err == nil)
+	return n, true, err
 }
