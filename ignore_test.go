@@ -1,6 +1,9 @@
 package fswatch
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,7 +12,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 type ignoreCase struct {
@@ -23,6 +28,7 @@ func mustNewIgnore(t *testing.T, opts IgnoreOptions) *Ignore {
 	if err != nil {
 		t.Fatalf("NewIgnore: %v", err)
 	}
+	t.Cleanup(func() { _ = ig.Close() })
 	return ig
 }
 
@@ -906,4 +912,496 @@ func TestIgnoreResetClearsTops(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("tops after Reset has %d entries, want 0", n)
 	}
+}
+
+// The resident worker relies on git check-ignore --stdin -z -v -n
+// answering each path, as soon as it is read and without stdin being
+// closed, with four NUL-terminated fields: source, line, pattern, path.
+func TestIgnoreGitCheckIgnoreProtocol(t *testing.T) {
+	root := t.TempDir()
+	initGitRepo(t, root)
+	mkfiles(t, root, map[string]string{".gitignore": "*.log\n!keep.log\nbuild/\n"})
+	cmd := exec.Command("git", "-C", root, "check-ignore", "--stdin", "-z", "-v", "-n")
+	configureGitCmd(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	r := bufio.NewReader(stdout)
+	ask := func(spec string) [4]string {
+		t.Helper()
+		if _, err := stdin.Write([]byte(spec + "\x00")); err != nil {
+			t.Fatalf("write %q: %v", spec, err)
+		}
+		type answer struct {
+			fields [4]string
+			err    error
+		}
+		ch := make(chan answer, 1)
+		go func() {
+			var a answer
+			for i := range a.fields {
+				f, err := r.ReadString(0)
+				if err != nil {
+					a.err = err
+					break
+				}
+				a.fields[i] = strings.TrimSuffix(f, "\x00")
+			}
+			ch <- a
+		}()
+		select {
+		case a := <-ch:
+			if a.err != nil {
+				t.Fatalf("read answer to %q: %v", spec, a.err)
+			}
+			return a.fields
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-ch
+			t.Fatalf("no answer to %q while stdin is open: git did not flush", spec)
+		}
+		return [4]string{}
+	}
+	for _, c := range []struct {
+		spec    string
+		pattern string
+	}{
+		{"a.log", "*.log"},
+		{"main.go", ""},
+		{"keep.log", "!keep.log"},
+		{"build/", "build/"},
+		{"sub/x.log", "*.log"},
+	} {
+		got := ask(c.spec)
+		if got[2] != c.pattern || got[3] != c.spec {
+			t.Errorf("answer to %q = %q, want pattern %q and the path as written", c.spec, got, c.pattern)
+		}
+		if c.pattern != "" && (got[0] != ".gitignore" || got[1] == "") {
+			t.Errorf("answer to %q = %q, want source .gitignore and a line", c.spec, got)
+		}
+	}
+	_ = stdin.Close()
+	waited = true
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("git check-ignore exited: %v", err)
+	}
+}
+
+func TestIgnoreCacheGenerations(t *testing.T) {
+	const half = ignoreCacheMax / 2
+	ig := mustNewIgnore(t, IgnoreOptions{})
+	answers := func(prefix string, n int) map[cacheKey]bool {
+		m := make(map[cacheKey]bool, n)
+		for i := range n {
+			m[cacheKey{path: fmt.Sprintf("/%s/%d", prefix, i)}] = i%2 == 0
+		}
+		return m
+	}
+	sizes := func() (int, int) {
+		ig.mu.Lock()
+		defer ig.mu.Unlock()
+		return len(ig.cache), len(ig.prevCache)
+	}
+	lookup := func(k cacheKey) (bool, bool) {
+		ig.mu.Lock()
+		defer ig.mu.Unlock()
+		return ig.cachedLocked(k)
+	}
+	gen := ig.gen.Load()
+
+	ig.cacheResults(gen, answers("a", half-10))
+	if c, p := sizes(); c != half-10 || p != 0 {
+		t.Fatalf("after first batch: cache %d, prev %d; want %d, 0", c, p, half-10)
+	}
+	// Past half, the generation turns over instead of being wiped.
+	ig.cacheResults(gen, answers("b", 100))
+	if c, p := sizes(); c != 100 || p != half-10 {
+		t.Fatalf("after rotation: cache %d, prev %d; want 100, %d", c, p, half-10)
+	}
+	// An answer of the older generation is found, and moved to the newer.
+	if v, ok := lookup(cacheKey{path: "/a/0"}); !ok || !v {
+		t.Fatalf("/a/0 from the older generation = (%v, %v), want (true, true)", v, ok)
+	}
+	if c, p := sizes(); c != 101 || p != half-11 {
+		t.Fatalf("after promotion: cache %d, prev %d; want 101, %d", c, p, half-11)
+	}
+	// A batch larger than a generation keeps the total bounded.
+	ig.cacheResults(gen, answers("c", ignoreCacheMax))
+	if c, p := sizes(); c != half || p != 101 {
+		t.Fatalf("after oversized batch: cache %d, prev %d; want %d, 101", c, p, half)
+	}
+	if _, ok := lookup(cacheKey{path: "/a/1"}); ok {
+		t.Fatal("/a/1 survived two rotations")
+	}
+	// Promotion into a full generation turns it over too.
+	if _, ok := lookup(cacheKey{path: "/b/1"}); !ok {
+		t.Fatal("/b/1 not found in the older generation")
+	}
+	if c, p := sizes(); c != 1 || p != half {
+		t.Fatalf("after promotion into a full generation: cache %d, prev %d; want 1, %d", c, p, half)
+	}
+
+	ig.Reset()
+	if c, p := sizes(); c != 0 || p != 0 {
+		t.Fatalf("after Reset: cache %d, prev %d; want 0, 0", c, p)
+	}
+	if ig.gen.Load() == gen {
+		t.Fatal("Reset did not advance the generation")
+	}
+	// Answers asked for before Reset are not cached after it.
+	ig.cacheResults(gen, answers("d", 10))
+	if c, p := sizes(); c != 0 || p != 0 {
+		t.Fatalf("stale batch cached: cache %d, prev %d", c, p)
+	}
+}
+
+// processDone reports whether w's process exited and was reaped.
+func processDone(w *gitWorker) bool {
+	return errors.Is(w.cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone)
+}
+
+func liveWorkers(ig *Ignore) []*gitWorker {
+	ig.pool.mu.Lock()
+	defer ig.pool.mu.Unlock()
+	var ws []*gitWorker
+	for w := range ig.pool.live {
+		ws = append(ws, w)
+	}
+	return ws
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func gitWorkerIgnore(t *testing.T, opts IgnoreOptions) *Ignore {
+	t.Helper()
+	opts.Git = true
+	ig := mustNewIgnore(t, opts)
+	if ig.pool == nil {
+		t.Skip("no git")
+	}
+	return ig
+}
+
+func TestIgnoreGitWorker(t *testing.T) {
+	t.Run("reusedAcrossBatches", func(t *testing.T) {
+		root := t.TempDir()
+		initGitRepo(t, root)
+		mkfiles(t, root, map[string]string{
+			".gitignore": "*.log\n",
+			"a.log":      "", "b.go": "", "c.log": "", "d.go": "",
+		})
+		ig := gitWorkerIgnore(t, IgnoreOptions{Patterns: []string{".git"}})
+		at := func(name string) IgnorePath { return IgnorePath{Path: filepath.Join(root, name)} }
+		if got := ig.IgnoreAll([]IgnorePath{at("a.log"), at("b.go")}); !slices.Equal(got, []bool{true, false}) {
+			t.Fatalf("first batch = %v", got)
+		}
+		first := liveWorkers(ig)
+		if len(first) != 1 {
+			t.Fatalf("%d workers after the first batch, want 1", len(first))
+		}
+		if got := ig.IgnoreAll([]IgnorePath{at("c.log"), at("d.go")}); !slices.Equal(got, []bool{true, false}) {
+			t.Fatalf("second batch = %v", got)
+		}
+		if n := ig.pool.spawned.Load(); n != 1 {
+			t.Fatalf("git started %d times for two batches, want 1", n)
+		}
+		if second := liveWorkers(ig); len(second) != 1 || second[0] != first[0] {
+			t.Fatal("second batch did not reuse the worker")
+		}
+		if processDone(first[0]) {
+			t.Fatal("idle worker is not running")
+		}
+	})
+
+	t.Run("resetRestarts", func(t *testing.T) {
+		root := t.TempDir()
+		initGitRepo(t, root)
+		mkfiles(t, root, map[string]string{".gitignore": "*.log\n", "a.log": "", "b.go": ""})
+		ig := gitWorkerIgnore(t, IgnoreOptions{Patterns: []string{".git"}})
+		paths := []IgnorePath{{Path: filepath.Join(root, "a.log")}, {Path: filepath.Join(root, "b.go")}}
+		if got := ig.IgnoreAll(paths); !slices.Equal(got, []bool{true, false}) {
+			t.Fatalf("before = %v", got)
+		}
+		old := liveWorkers(ig)
+		if len(old) != 1 {
+			t.Fatalf("%d workers, want 1", len(old))
+		}
+		write(t, filepath.Join(root, ".gitignore"), "*.go\n")
+		ig.Reset()
+		if n := len(liveWorkers(ig)); n != 0 {
+			t.Fatalf("%d workers after Reset, want 0", n)
+		}
+		if !processDone(old[0]) {
+			t.Fatal("Reset left the worker running")
+		}
+		if got := ig.IgnoreAll(paths); !slices.Equal(got, []bool{false, true}) {
+			t.Fatalf("after Reset with new rules = %v, want [false true]", got)
+		}
+		if n := ig.pool.spawned.Load(); n != 2 {
+			t.Fatalf("git started %d times, want 2", n)
+		}
+	})
+
+	t.Run("idleExit", func(t *testing.T) {
+		root := t.TempDir()
+		initGitRepo(t, root)
+		mkfiles(t, root, map[string]string{".gitignore": "*.log\n", "a.log": ""})
+		ig := gitWorkerIgnore(t, IgnoreOptions{Patterns: []string{".git"}})
+		ig.pool.idleFor = 30 * time.Millisecond
+		if !ig.Ignore(filepath.Join(root, "a.log"), false) {
+			t.Fatal("a.log not ignored")
+		}
+		ws := liveWorkers(ig)
+		if len(ws) != 1 {
+			t.Fatalf("%d workers, want 1", len(ws))
+		}
+		waitFor(t, "the idle worker to stop", func() bool {
+			return len(liveWorkers(ig)) == 0 && processDone(ws[0])
+		})
+		// A later query starts another.
+		if ig.Ignore(filepath.Join(root, "b.go"), false) {
+			t.Fatal("b.go ignored")
+		}
+		if n := ig.pool.spawned.Load(); n != 2 {
+			t.Fatalf("git started %d times, want 2", n)
+		}
+	})
+
+	t.Run("symlinkFallback", func(t *testing.T) {
+		outer := t.TempDir()
+		repo := filepath.Join(outer, "repo")
+		outside := filepath.Join(outer, "outside")
+		for _, d := range []string{repo, outside} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		initGitRepo(t, repo)
+		mkfiles(t, repo, map[string]string{".gitignore": "*.log\n", "debug.log": "", "main.go": "", "z.log": ""})
+		extlink := filepath.Join(repo, "extlink")
+		if err := os.Symlink(outside, extlink); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		var mu sync.Mutex
+		var logs []string
+		ig := gitWorkerIgnore(t, IgnoreOptions{
+			Patterns: []string{".git"},
+			Logf: func(format string, args ...any) {
+				mu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				mu.Unlock()
+			},
+		})
+		// git exits 128 on "extlink/" after answering debug.log.
+		got := ig.ignoredEntries(repo, repo, []string{"debug.log", "extlink", "main.go"}, []bool{false, true, false})
+		if want := []bool{true, false, false}; !slices.Equal(got, want) {
+			t.Fatalf("ignoredEntries = %v, want %v", got, want)
+		}
+		if n := ig.pool.spawned.Load(); n != 1 {
+			t.Fatalf("git worker started %d times, want 1", n)
+		}
+		if n := len(liveWorkers(ig)); n != 0 {
+			t.Fatalf("%d workers kept after git failed, want 0", n)
+		}
+		ig.mu.Lock()
+		_, dbgOK := ig.cache[cacheKey{path: filepath.Join(repo, "debug.log")}]
+		_, mainOK := ig.cache[cacheKey{path: filepath.Join(repo, "main.go")}]
+		_, linkOK := ig.cache[cacheKey{path: extlink, isDir: true}]
+		ig.mu.Unlock()
+		if !dbgOK || !mainOK || linkOK {
+			t.Fatalf("cached debug.log %v, main.go %v, extlink %v; want true, true, false", dbgOK, mainOK, linkOK)
+		}
+		mu.Lock()
+		nlogs := len(logs)
+		mu.Unlock()
+		if nlogs != 1 {
+			t.Fatalf("logs = %q, want one for extlink/", logs)
+		}
+		// The work tree still gets a resident worker.
+		if !ig.IgnoreAll([]IgnorePath{{Path: filepath.Join(repo, "z.log")}})[0] {
+			t.Fatal("z.log not ignored")
+		}
+		if n := len(liveWorkers(ig)); n != 1 || ig.pool.spawned.Load() != 2 {
+			t.Fatalf("%d workers after a good batch (%d started), want 1 (2)", n, ig.pool.spawned.Load())
+		}
+	})
+
+	t.Run("closeIdempotent", func(t *testing.T) {
+		root := t.TempDir()
+		initGitRepo(t, root)
+		mkfiles(t, root, map[string]string{".gitignore": "*.log\n", "a.log": "", "b.log": ""})
+		ig := gitWorkerIgnore(t, IgnoreOptions{Patterns: []string{".git"}})
+		if !ig.IgnoreAll([]IgnorePath{{Path: filepath.Join(root, "a.log")}})[0] {
+			t.Fatal("a.log not ignored")
+		}
+		ws := liveWorkers(ig)
+		if err := ig.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ig.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(ws) != 1 || !processDone(ws[0]) || len(liveWorkers(ig)) != 0 {
+			t.Fatal("Close left a worker running")
+		}
+		// Still usable, a process per query.
+		if !ig.IgnoreAll([]IgnorePath{{Path: filepath.Join(root, "b.log")}})[0] {
+			t.Fatal("b.log not ignored after Close")
+		}
+		if n := ig.pool.spawned.Load(); n != 1 || len(liveWorkers(ig)) != 0 {
+			t.Fatalf("worker started after Close (%d started)", n)
+		}
+		var nilIg *Ignore
+		_ = nilIg.Close()
+	})
+
+	t.Run("concurrentWithReset", func(t *testing.T) {
+		root := t.TempDir()
+		initGitRepo(t, root)
+		files := map[string]string{".gitignore": "*.log\n"}
+		for i := range 40 {
+			files[fmt.Sprintf("f%02d.log", i)] = ""
+			files[fmt.Sprintf("f%02d.go", i)] = ""
+		}
+		mkfiles(t, root, files)
+		ig := gitWorkerIgnore(t, IgnoreOptions{Patterns: []string{".git"}})
+		var wg sync.WaitGroup
+		errs := make(chan string, 64)
+		for g := range 4 {
+			wg.Go(func() {
+				for i := range 20 {
+					var paths []IgnorePath
+					for j := range 40 {
+						ext := ".go"
+						if (i+j+g)%2 == 0 {
+							ext = ".log"
+						}
+						paths = append(paths, IgnorePath{Path: filepath.Join(root, fmt.Sprintf("f%02d%s", j, ext))})
+					}
+					for j, v := range ig.IgnoreAll(paths) {
+						if v != strings.HasSuffix(paths[j].Path, ".log") {
+							errs <- fmt.Sprintf("%s ignored = %v", paths[j].Path, v)
+							return
+						}
+					}
+				}
+			})
+		}
+		wg.Go(func() {
+			for range 10 {
+				ig.Reset()
+				time.Sleep(time.Millisecond)
+			}
+		})
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Error(e)
+		}
+	})
+}
+
+// fakeGit writes an executable script standing in for git.
+func fakeGit(t *testing.T, body string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script")
+	}
+	p := filepath.Join(t.TempDir(), "git")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestIgnoreGitWorkerFailures(t *testing.T) {
+	items := func(root string) []cacheKey {
+		return []cacheKey{{path: filepath.Join(root, "a.log")}, {path: filepath.Join(root, "b.go")}}
+	}
+
+	t.Run("cancelKills", func(t *testing.T) {
+		root := t.TempDir()
+		ig := gitWorkerIgnore(t, IgnoreOptions{})
+		ig.git = fakeGit(t, "exec sleep 30")
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		start := time.Now()
+		if res := ig.checkIgnoreCtx(ctx, root, items(root)); res != nil {
+			t.Fatalf("canceled query answered %v", res)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Fatalf("canceled query took %v", d)
+		}
+		if n := len(liveWorkers(ig)); n != 0 {
+			t.Fatalf("%d workers kept after cancelation, want 0", n)
+		}
+	})
+
+	t.Run("timeoutKills", func(t *testing.T) {
+		root := t.TempDir()
+		var mu sync.Mutex
+		var logs []string
+		ig := gitWorkerIgnore(t, IgnoreOptions{Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		}})
+		ig.git = fakeGit(t, "exec sleep 30")
+		ig.gitTimeout = 100 * time.Millisecond
+		start := time.Now()
+		if res := ig.checkIgnoreCtx(context.Background(), root, items(root)); len(res) != 0 {
+			t.Fatalf("timed out query answered %v", res)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Fatalf("timed out query took %v", d)
+		}
+		if n := len(liveWorkers(ig)); n != 0 {
+			t.Fatalf("%d workers kept after timeout, want 0", n)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(logs) != 1 || !strings.Contains(logs[0], "timed out") {
+			t.Fatalf("logs = %q, want one timeout", logs)
+		}
+	})
+
+	t.Run("garbledAnswerFallsBack", func(t *testing.T) {
+		root := t.TempDir()
+		ig := gitWorkerIgnore(t, IgnoreOptions{})
+		// Answers every query, worker or not, with a path not asked about.
+		ig.git = fakeGit(t, `printf 'x\0y\0z\0w\0'`)
+		res := ig.checkIgnoreCtx(context.Background(), root, items(root))
+		for _, k := range items(root) {
+			if v, ok := res[k]; !ok || v {
+				t.Errorf("%s = (%v, %v), want (false, true) from the fallback query", k.path, v, ok)
+			}
+		}
+		if n := len(liveWorkers(ig)); n != 0 {
+			t.Fatalf("%d workers kept after a garbled answer, want 0", n)
+		}
+	})
 }
