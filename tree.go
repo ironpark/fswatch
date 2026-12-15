@@ -51,6 +51,11 @@ type TreeBatch struct {
 	// watched directories are nested, a change is attributed to the most
 	// specific containing root.
 	Dirs []string
+	// Paths are the changed files the system named in this batch. Empty
+	// when Lost is set, because a dropped or overflowed queue would make
+	// the list incomplete. Paths is dropped once the batch is sent. The
+	// tree still keeps no stamp of the files below it.
+	Paths []string
 	// At is when the first of them was noticed.
 	At time.Time
 	// Lost reports that the operating system dropped events, so every
@@ -346,6 +351,7 @@ func (t *Tree) Run(ctx context.Context, out chan<- TreeBatch) error {
 			return nil
 		case send <- batch:
 			clear(l.pending)
+			l.paths = nil
 			l.at = time.Time{}
 			l.lost = false
 			l.cached = TreeBatch{}
@@ -422,6 +428,7 @@ type treeLoop struct {
 	src       source
 	roots     []string
 	pending   map[string]bool
+	paths     []string
 	at        time.Time
 	lost      bool
 	cached    TreeBatch
@@ -448,10 +455,20 @@ func (l *treeLoop) rewatch() error {
 			}
 		}
 		if len(l.pending) == 0 {
+			l.paths = nil
 			l.at = time.Time{}
 			l.lost = false
 			l.cached = TreeBatch{}
 			l.dirty = false
+		} else if len(l.paths) > 0 {
+			kept := l.paths[:0]
+			for _, p := range l.paths {
+				if r := bestRoot(l.roots, filepath.Clean(p)); r != "" && l.pending[r] {
+					kept = append(kept, p)
+				}
+			}
+			l.paths = kept
+			l.dirty = true
 		}
 	}
 	if l.t.newSource == nil {
@@ -489,10 +506,17 @@ func (l *treeLoop) sendable(out chan<- TreeBatch) (chan<- TreeBatch, TreeBatch) 
 		return nil, TreeBatch{}
 	}
 	if l.dirty || len(l.cached.Dirs) == 0 {
+		var paths []string
+		if !l.lost {
+			paths = slices.Clone(l.paths)
+			slices.Sort(paths)
+			paths = slices.Compact(paths)
+		}
 		l.cached = TreeBatch{
-			Dirs: slices.Sorted(maps.Keys(l.pending)),
-			At:   l.at,
-			Lost: l.lost,
+			Dirs:  slices.Sorted(maps.Keys(l.pending)),
+			Paths: paths,
+			At:    l.at,
+			Lost:  l.lost,
 		}
 		l.dirty = false
 	}
@@ -532,6 +556,7 @@ func (l *treeLoop) onSettle() error {
 		}
 		if len(l.roots) > 0 {
 			l.lost = true
+			l.paths = nil
 			if l.at.IsZero() {
 				l.at = now
 			}
@@ -552,24 +577,28 @@ func (l *treeLoop) onSettle() error {
 				}
 			}
 		}
+		if l.lost {
+			break
+		}
 		for _, p := range paths {
-			if len(l.pending) == len(l.roots) {
-				break
-			}
 			if p == "" {
 				continue
 			}
 			clean := filepath.Clean(p)
 			best := bestRoot(l.roots, clean)
-			if best == "" || l.pending[best] {
+			if best == "" {
 				continue
 			}
-			if r, ok := l.t.rootOfCleaned(best, clean); ok {
-				if l.at.IsZero() {
-					l.at = now
-				}
-				l.pending[r] = true
-				l.dirty = true
+			if _, ok := l.t.rootOfCleaned(best, clean); !ok {
+				continue
+			}
+			if l.at.IsZero() {
+				l.at = now
+			}
+			l.paths = append(l.paths, clean)
+			l.dirty = true
+			if !l.pending[best] {
+				l.pending[best] = true
 			}
 		}
 	}
